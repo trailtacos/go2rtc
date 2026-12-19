@@ -71,7 +71,7 @@ func TestOpusTimestampScaler(t *testing.T) {
 	}
 }
 
-func TestAccessoryCacheAndClone(t *testing.T) {
+func TestReuseAccessoryForFreeStream(t *testing.T) {
 	videoTLV, err := tlv8.Marshal(camera.SupportedVideoStreamConfiguration{
 		Codecs: []camera.VideoCodecConfiguration{
 			{
@@ -130,30 +130,15 @@ func TestAccessoryCacheAndClone(t *testing.T) {
 		},
 	}
 
-	const devID = "AA:BB:CC:DD:EE:FF"
-	accessoryCache.Store(devID, acc.Clone())
-	t.Cleanup(func() { accessoryCache.Delete(devID) })
-
-	// GetMedias must succeed from cache with no live HAP connection.
-	client := &Client{hap: &hap.Client{DeviceID: devID}}
+	// GetMedias and GetFreeStreamFromAccessory reuse the single fetched accessory without extra HAP I/O.
+	client := &Client{hap: &hap.Client{DeviceID: "AA:BB:CC:DD:EE:FF"}, acc: acc}
 	medias := client.GetMedias()
 	if len(medias) != 4 {
 		t.Fatalf("got %d medias, want 4 (video, audio, jpeg, speaker): %v", len(medias), medias)
 	}
-	if !client.accCached || client.acc == nil {
-		t.Fatalf("expected accCached=true and non-nil acc")
-	}
 
-	// Mutating the client's cloned accessory must not mutate the cached copy.
-	client.acc.Services[0].Characters[0].Value = "mutated"
-	cached, _ := accessoryCache.Load(devID)
-	if cached.(*hap.Accessory).Services[0].Characters[0].Value == "mutated" {
-		t.Fatal("accessory clone shared mutable Character pointer with cache")
-	}
-
-	// GetFreeStreamFromAccessory(refreshStatus=false) should select slot 2 without I/O.
 	stream := &camera.Stream{}
-	if err := stream.GetFreeStreamFromAccessory(client.acc, false); err != nil {
+	if err := stream.GetFreeStreamFromAccessory(client.acc); err != nil {
 		t.Fatalf("GetFreeStreamFromAccessory failed: %v", err)
 	}
 }
@@ -233,15 +218,12 @@ func TestSpropCacheAndExtract(t *testing.T) {
 			},
 		},
 	}
-	accessoryCache.Store(devID, acc.Clone())
-	t.Cleanup(func() { accessoryCache.Delete(devID) })
-
 	sprop := base64.StdEncoding.EncodeToString(sampleSPS) + "," + base64.StdEncoding.EncodeToString(samplePPS)
 	key768 := devID + "|768x1024"
 	spropCache.Store(key768, sprop)
 	t.Cleanup(func() { spropCache.Delete(key768) })
 
-	c768 := &Client{hap: &hap.Client{DeviceID: devID}, MaxWidth: 768, MaxHeight: 1024}
+	c768 := &Client{hap: &hap.Client{DeviceID: devID}, acc: acc, MaxWidth: 768, MaxHeight: 1024}
 	medias768 := c768.GetMedias()
 	fmtp768 := medias768[0].Codecs[0].FmtpLine
 	if !strings.Contains(fmtp768, "sprop-parameter-sets="+sprop) {
@@ -260,7 +242,7 @@ func TestSpropCacheAndExtract(t *testing.T) {
 	}
 
 	// A different resolution (600x800) must NOT receive 768x1024's cached SPS/PPS.
-	c600 := &Client{hap: &hap.Client{DeviceID: devID}, MaxWidth: 600, MaxHeight: 800}
+	c600 := &Client{hap: &hap.Client{DeviceID: devID}, acc: acc, MaxWidth: 600, MaxHeight: 800}
 	medias600 := c600.GetMedias()
 	if strings.Contains(medias600[0].Codecs[0].FmtpLine, "sprop-parameter-sets=") {
 		t.Fatalf("600x800 unexpectedly received 768x1024 sprop: %q", medias600[0].Codecs[0].FmtpLine)

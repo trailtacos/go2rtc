@@ -14,6 +14,19 @@ const RTPPacketVersionAVC = 0
 const PSMaxSize = 128 // the biggest SPS I've seen is 48 (EZVIZ CS-CV210)
 
 func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
+	return rtpDepay(codec, false, handler)
+}
+
+// RTPDepayTolerant behaves like RTPDepay, except when an IDR keyframe FU-A
+// loses a trailing/middle UDP fragment after receiving valid slice data, it
+// flushes the partial IDR (with SPS/PPS prepended) instead of discarding the
+// entire keyframe. Intended for software-decoder consumers (e.g. FFmpeg over
+// NUT) so a single lost Wi-Fi packet doesn't stall startup for a full GOP.
+func RTPDepayTolerant(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
+	return rtpDepay(codec, true, handler)
+}
+
+func rtpDepay(codec *core.Codec, allowPartialIDR bool, handler core.HandlerFunc) core.HandlerFunc {
 	depack := &codecs.H264Packet{IsAVC: true}
 
 	sps, pps := GetParameterSet(codec.FmtpLine)
@@ -23,6 +36,9 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 
 	var inFU bool       // an unfinished FU-A NAL unit is being assembled
 	var fuSeqNum uint16 // sequence number of the last FU-A fragment
+	var fuType byte
+	var fuTS uint32
+	var fuBuf []byte
 
 	return func(packet *rtp.Packet) {
 		//log.Printf("[RTP] codec: %s, nalu: %2d, size: %6d, ts: %10d, pt: %2d, ssrc: %d, seq: %d, %v", codec.Name, packet.Payload[0]&0x1F, len(packet.Payload), packet.Timestamp, packet.PayloadType, packet.SSRC, packet.SequenceNumber, packet.Marker)
@@ -37,9 +53,31 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 		// - a new FU-A starts (Start bit, 0x80);
 		// - an RTP fragment is lost or arrives out of order.
 		if inFU && (!isFU || data[1]&0x80 != 0 || packet.SequenceNumber != fuSeqNum+1) {
+			if allowPartialIDR && fuType == NALUTypeIFrame && len(fuBuf) >= 256 {
+				var out []byte
+				if len(buf) > 0 {
+					out = make([]byte, 0, len(buf)+4+len(fuBuf))
+					out = append(out, buf...)
+				} else {
+					out = make([]byte, 0, len(ps)+4+len(fuBuf))
+					out = append(out, ps...)
+				}
+				out = binary.BigEndian.AppendUint32(out, uint32(len(fuBuf)))
+				out = append(out, fuBuf...)
+
+				clone := *packet
+				clone.Version = RTPPacketVersionAVC
+				clone.Marker = true
+				clone.Timestamp = fuTS
+				clone.Payload = out
+				handler(&clone)
+			}
+
 			// Recreate the depacketizer to discard Pion's internal FU-A buffer.
 			depack = &codecs.H264Packet{IsAVC: true}
 			buf = buf[:0]
+			fuBuf = fuBuf[:0]
+			fuType = 0
 			inFU = false
 		}
 
@@ -50,6 +88,23 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 			if !inFU && data[1]&0x80 == 0 {
 				buf = buf[:0]
 				return
+			}
+
+			if allowPartialIDR {
+				if !inFU {
+					fuType = data[1] & 0x1F
+					fuTS = packet.Timestamp
+					if fuType == NALUTypeIFrame {
+						fuBuf = append(fuBuf[:0], (data[0]&0xE0)|fuType)
+						fuBuf = append(fuBuf, data[2:]...)
+					}
+				} else if fuType == NALUTypeIFrame && len(fuBuf) < 5*1024*1024 {
+					fuBuf = append(fuBuf, data[2:]...)
+				}
+				if data[1]&0x40 != 0 {
+					fuBuf = fuBuf[:0]
+					fuType = 0
+				}
 			}
 
 			// Keep the FU-A active until the End bit (0x40) is set.

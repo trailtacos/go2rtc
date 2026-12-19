@@ -258,3 +258,59 @@ func TestRTPDepayCachesInBandParameterSets(t *testing.T) {
 		}
 	}
 }
+
+func TestRTPDepayTolerantPartialIDR(t *testing.T) {
+	codec := &core.Codec{
+		Name:      core.CodecH264,
+		ClockRate: 90000,
+		FmtpLine:  "packetization-mode=1;profile-level-id=4D0028;sprop-parameter-sets=Z00AKJpk,aO48gA==",
+	}
+
+	chunk1 := make([]byte, 300)
+	chunk2 := make([]byte, 300)
+	for i := range chunk1 {
+		chunk1[i] = 0xAA
+		chunk2[i] = 0xBB
+	}
+
+	makeFUA := func(seq uint16, ts uint32, hdr byte, body []byte) *rtp.Packet {
+		p := make([]byte, 2+len(body))
+		p[0] = 0x7C // NRI=3, type=28 (FU-A)
+		p[1] = hdr
+		copy(p[2:], body)
+		return &rtp.Packet{Header: rtp.Header{SequenceNumber: seq, Timestamp: ts}, Payload: p}
+	}
+
+	var got []*core.Packet
+	depay := RTPDepayTolerant(codec, func(pkt *core.Packet) {
+		cp := *pkt
+		cp.Payload = append([]byte(nil), pkt.Payload...)
+		got = append(got, &cp)
+	})
+
+	// IDR FU-A start + middle, then seq 12 is lost, seq 13 is End fragment.
+	depay(makeFUA(10, 1000, 0x85, chunk1))
+	depay(makeFUA(11, 1000, 0x05, chunk2))
+	depay(makeFUA(13, 1000, 0x45, []byte{0xCC}))
+
+	if len(got) != 1 {
+		t.Fatalf("got %d frames, want 1 partial IDR", len(got))
+	}
+	if !IsKeyframe(got[0].Payload) {
+		t.Fatal("emitted partial IDR failed IsKeyframe check")
+	}
+	if got[0].Timestamp != 1000 {
+		t.Fatalf("timestamp = %d, want 1000", got[0].Timestamp)
+	}
+	wantTypes := []byte{NALUTypeSPS, NALUTypePPS, NALUTypeIFrame}
+	if types := NALUTypes(got[0].Payload); !reflect.DeepEqual(types, wantTypes) {
+		t.Fatalf("NALUTypes = %v, want %v", types, wantTypes)
+	}
+
+	// Damaged P-frame FU-A must still be dropped.
+	depay(makeFUA(20, 2000, 0x81, chunk1))
+	depay(makeFUA(22, 2000, 0x41, chunk2))
+	if len(got) != 1 {
+		t.Fatalf("damaged P-frame should not have been emitted, got %d frames", len(got))
+	}
+}

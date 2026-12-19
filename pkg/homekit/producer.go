@@ -20,17 +20,19 @@ import (
 	"github.com/pion/rtp"
 )
 
-// accessoryCache caches the static HAP accessory tree per device_id across
-// reconnects so GetMedias() needs zero round-trips and Start() refreshes only
-// the small StreamingStatus characteristics instead of fetching /accessories
-// twice per cold start.
-var accessoryCache sync.Map // string (device_id) -> *hap.Accessory
-
 // spropCache caches the last observed H.264 SPS/PPS pair ("<b64sps>,<b64pps>")
-// per device_id + requested max resolution so RTSP/WebRTC consumers (such as
-// ffmpeg) receive sprop-parameter-sets immediately in SDP without waiting for
-// an in-band keyframe probe.
+// per device_id + requested max resolution so RTSP/WebRTC/NUT consumers receive
+// sprop-parameter-sets immediately even if initial SPS/PPS UDP packets drop.
 var spropCache sync.Map // string ("device_id|WxH") -> string
+
+// Trace receives optional startup/RTP timing diagnostics when trace logging is enabled.
+var Trace func(format string, v ...any)
+
+func tracef(format string, v ...any) {
+	if Trace != nil {
+		Trace(format, v...)
+	}
+}
 
 // Deprecated: rename to Producer
 type Client struct {
@@ -39,8 +41,7 @@ type Client struct {
 	hap  *hap.Client
 	srtp *srtp.Server
 
-	acc       *hap.Accessory
-	accCached bool
+	acc *hap.Accessory
 
 	videoConfig camera.SupportedVideoStreamConfiguration
 	audioConfig camera.SupportedAudioStreamConfiguration
@@ -59,10 +60,13 @@ type Client struct {
 }
 
 func Dial(rawURL string, server *srtp.Server) (*Client, error) {
+	t0 := time.Now()
 	conn, err := hap.Dial(rawURL)
 	if err != nil {
+		tracef("[homekit] dial failed elapsed=%s err=%v", time.Since(t0).Round(time.Millisecond), err)
 		return nil, err
 	}
+	tracef("[homekit] dial ok addr=%s elapsed=%s", conn.Conn.RemoteAddr(), time.Since(t0).Round(time.Millisecond))
 
 	client := &Client{
 		Connection: core.Connection{
@@ -90,22 +94,16 @@ func (c *Client) GetMedias() []*core.Media {
 		return c.Medias
 	}
 
-	var acc *hap.Accessory
-	if c.hap.DeviceID != "" {
-		if v, ok := accessoryCache.Load(c.hap.DeviceID); ok {
-			acc = v.(*hap.Accessory).Clone()
-			c.accCached = true
-		}
-	}
+	t0 := time.Now()
+	acc := c.acc
 	if acc == nil {
 		var err error
 		acc, err = c.hap.GetFirstAccessory()
 		if err != nil {
 			return nil
 		}
-		c.accCached = false
+		c.acc = acc
 	}
-	c.acc = acc
 
 	// Some cameras (ex. Logitech Circle 2) expose several RTP stream
 	// services and the first one is a stub: streaming status "unavailable"
@@ -141,16 +139,15 @@ func (c *Client) GetMedias() []*core.Media {
 	if !found {
 		return nil
 	}
-	if !c.accCached && c.hap.DeviceID != "" {
-		accessoryCache.Store(c.hap.DeviceID, acc.Clone())
-	}
 
 	c.SDP = fmt.Sprintf("%+v\n%+v", c.videoConfig, c.audioConfig)
 
 	videoMedia := videoToMedia(c.videoConfig.Codecs)
+	spropHit := false
 	if key := c.spropCacheKey(); key != "" {
 		if v, ok := spropCache.Load(key); ok {
 			sprop := v.(string)
+			spropHit = true
 			for _, codec := range videoMedia.Codecs {
 				if codec.Name == core.CodecH264 && !strings.Contains(codec.FmtpLine, "sprop-parameter-sets=") {
 					codec.FmtpLine = "packetization-mode=1;" + codec.FmtpLine + ";sprop-parameter-sets=" + sprop
@@ -158,6 +155,7 @@ func (c *Client) GetMedias() []*core.Media {
 			}
 		}
 	}
+	tracef("[homekit] get_medias sprop_cached=%v elapsed=%s", spropHit, time.Since(t0).Round(time.Millisecond))
 
 	c.Medias = []*core.Media{
 		videoMedia,
@@ -245,22 +243,9 @@ func (c *Client) Start() error {
 	}
 	c.mu.Unlock()
 
-	stream, err := camera.PrepareStreamWithAccessory(c.hap, c.acc, c.accCached, c.videoSession, c.audioSession)
-	if err != nil && c.accCached {
-		// Cached IIDs may be stale (e.g. after a camera firmware update);
-		// evict the entry and retry once with a fresh /accessories fetch.
-		if c.hap.DeviceID != "" {
-			accessoryCache.Delete(c.hap.DeviceID)
-		}
-		if fresh, ferr := c.hap.GetFirstAccessory(); ferr == nil {
-			if c.hap.DeviceID != "" {
-				accessoryCache.Store(c.hap.DeviceID, fresh.Clone())
-			}
-			c.acc = fresh
-			c.accCached = false
-			stream, err = camera.PrepareStreamWithAccessory(c.hap, fresh, false, c.videoSession, c.audioSession)
-		}
-	}
+	tPrep := time.Now()
+	stream, err := camera.PrepareStreamWithAccessory(c.hap, c.acc, c.videoSession, c.audioSession)
+	tracef("[homekit] prepare elapsed=%s err=%v", time.Since(tPrep).Round(time.Millisecond), err)
 	if err != nil {
 		return err
 	}
@@ -271,13 +256,23 @@ func (c *Client) Start() error {
 	deadline := time.NewTimer(core.ConnDeadline)
 	defer deadline.Stop()
 
+	var startDone time.Time
 	if videoTrack != nil {
 		spropKey := c.spropCacheKey()
 		var spsBuf, ppsBuf []byte
 		var lastSprop string
+		var gotVideo, gotAudio bool
 
 		c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
 			deadline.Reset(core.ConnDeadline)
+			if !gotVideo {
+				gotVideo = true
+				var nt byte
+				if len(packet.Payload) > 0 {
+					nt = packet.Payload[0] & 0x1F
+				}
+				tracef("[homekit] first_video_rtp after_start=%s len=%d nal=%d", time.Since(startDone).Round(time.Millisecond), len(packet.Payload), nt)
+			}
 			if spropKey != "" && len(packet.Payload) >= 2 {
 				if nt := packet.Payload[0] & 0x1F; nt == h264.NALUTypeSPS || nt == h264.NALUTypePPS || nt == 24 {
 					if extractRTPParamSets(packet.Payload, &spsBuf, &ppsBuf) && len(spsBuf) > 0 && len(ppsBuf) > 0 {
@@ -295,6 +290,10 @@ func (c *Client) Start() error {
 
 		if audioTrack != nil {
 			c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
+				if !gotAudio {
+					gotAudio = true
+					tracef("[homekit] first_audio_rtp after_start=%s len=%d", time.Since(startDone).Round(time.Millisecond), len(packet.Payload))
+				}
 				audioTrack.WriteRTP(packet)
 				c.Recv += len(packet.Payload)
 			}
@@ -323,10 +322,14 @@ func (c *Client) Start() error {
 
 	// Register SRTP sessions and open UDP BEFORE SessionCommandStart so we
 	// receive the camera's initial IDR keyframe instead of dropping it.
+	startDone = time.Now()
 	c.srtp.AddSession(c.videoSession)
 	c.srtp.AddSession(c.audioSession)
 
-	if err = c.stream.Start(videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate); err != nil {
+	tStart := time.Now()
+	err = c.stream.Start(videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
+	tracef("[homekit] session_start elapsed=%s err=%v", time.Since(tStart).Round(time.Millisecond), err)
+	if err != nil {
 		c.srtp.DelSession(c.videoSession)
 		c.srtp.DelSession(c.audioSession)
 		return err
