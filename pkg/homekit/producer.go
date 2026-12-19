@@ -21,6 +21,8 @@ type Client struct {
 	hap  *hap.Client
 	srtp *srtp.Server
 
+	acc *hap.Accessory
+
 	videoConfig camera.SupportedVideoStreamConfiguration
 	audioConfig camera.SupportedAudioStreamConfiguration
 
@@ -65,9 +67,14 @@ func (c *Client) GetMedias() []*core.Media {
 		return c.Medias
 	}
 
-	acc, err := c.hap.GetFirstAccessory()
-	if err != nil {
-		return nil
+	acc := c.acc
+	if acc == nil {
+		var err error
+		acc, err = c.hap.GetFirstAccessory()
+		if err != nil {
+			return nil
+		}
+		c.acc = acc
 	}
 
 	// Some cameras (ex. Logitech Circle 2) expose several RTP stream
@@ -145,7 +152,7 @@ func (c *Client) Start() error {
 	c.audioSession = &srtp.Session{Local: c.srtpEndpoint()}
 
 	var err error
-	c.stream, err = camera.NewStream(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
+	c.stream, err = camera.NewStreamWithAccessory(c.hap, c.acc, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
 	if err != nil {
 		return err
 	}

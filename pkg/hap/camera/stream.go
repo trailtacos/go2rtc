@@ -18,13 +18,26 @@ func NewStream(
 	client *hap.Client, videoCodec *VideoCodecConfiguration, audioCodec *AudioCodecConfiguration,
 	videoSession, audioSession *srtp.Session, bitrate int,
 ) (*Stream, error) {
+	return NewStreamWithAccessory(client, nil, videoCodec, audioCodec, videoSession, audioSession, bitrate)
+}
+
+func NewStreamWithAccessory(
+	client *hap.Client, acc *hap.Accessory, videoCodec *VideoCodecConfiguration, audioCodec *AudioCodecConfiguration,
+	videoSession, audioSession *srtp.Session, bitrate int,
+) (*Stream, error) {
 	stream := &Stream{
 		id:     core.RandString(16, 0),
 		client: client,
 	}
 
-	if err := stream.GetFreeStream(); err != nil {
-		return nil, err
+	if acc != nil {
+		if err := stream.GetFreeStreamFromAccessory(acc); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := stream.GetFreeStream(); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := stream.ExchangeEndpoints(videoSession, audioSession); err != nil {
@@ -88,11 +101,17 @@ func (s *Stream) GetFreeStream() error {
 		return err
 	}
 
+	return s.GetFreeStreamFromAccessory(acc)
+}
+
+// GetFreeStreamFromAccessory picks an available RTP streaming service from an
+// already-fetched accessory so callers do not fetch /accessories twice.
+func (s *Stream) GetFreeStreamFromAccessory(acc *hap.Accessory) error {
 	for _, srv := range acc.Services {
 		for _, char := range srv.Characters {
 			if char.Type == TypeStreamingStatus {
 				var status StreamingStatus
-				if err = char.ReadTLV8(&status); err != nil {
+				if err := char.ReadTLV8(&status); err != nil {
 					return err
 				}
 
