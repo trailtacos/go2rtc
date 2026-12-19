@@ -31,11 +31,6 @@ func Init() {
 	app.LoadConfig(&cfg)
 
 	log = app.GetLogger("homekit")
-	if log.Trace().Enabled() {
-		homekit.Trace = func(format string, v ...any) {
-			log.Trace().Msgf(format, v...)
-		}
-	}
 
 	streams.HandleFunc("homekit", streamHandler)
 
