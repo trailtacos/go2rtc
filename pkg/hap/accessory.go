@@ -31,6 +31,40 @@ type Accessory struct {
 	Services []*Service `json:"services"`
 }
 
+// Clone returns a deep copy of the accessory tree so cached metadata can be
+// safely mutated per streaming session without races.
+func (a *Accessory) Clone() *Accessory {
+	if a == nil {
+		return nil
+	}
+	cp := &Accessory{
+		AID:      a.AID,
+		Services: make([]*Service, len(a.Services)),
+	}
+	for i, srv := range a.Services {
+		if srv == nil {
+			continue
+		}
+		sc := *srv
+		if srv.Linked != nil {
+			sc.Linked = append([]int(nil), srv.Linked...)
+		}
+		sc.Characters = make([]*Character, len(srv.Characters))
+		for j, ch := range srv.Characters {
+			if ch == nil {
+				continue
+			}
+			cc := *ch
+			if ch.Perms != nil {
+				cc.Perms = append([]string(nil), ch.Perms...)
+			}
+			sc.Characters[j] = &cc
+		}
+		cp.Services[i] = &sc
+	}
+	return cp
+}
+
 func (a *Accessory) InitIID() {
 	serviceN := map[string]byte{}
 	for _, service := range a.Services {

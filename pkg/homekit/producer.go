@@ -16,12 +16,21 @@ import (
 	"github.com/pion/rtp"
 )
 
+// accessoryCache caches the static HAP accessory tree per device_id across
+// reconnects so GetMedias() needs zero round-trips and Start() refreshes only
+// the small StreamingStatus characteristics instead of fetching /accessories
+// twice per cold start.
+var accessoryCache sync.Map // string (device_id) -> *hap.Accessory
+
 // Deprecated: rename to Producer
 type Client struct {
 	core.Connection
 
 	hap  *hap.Client
 	srtp *srtp.Server
+
+	acc       *hap.Accessory
+	accCached bool
 
 	videoConfig camera.SupportedVideoStreamConfiguration
 	audioConfig camera.SupportedAudioStreamConfiguration
@@ -71,10 +80,22 @@ func (c *Client) GetMedias() []*core.Media {
 		return c.Medias
 	}
 
-	acc, err := c.hap.GetFirstAccessory()
-	if err != nil {
-		return nil
+	var acc *hap.Accessory
+	if c.hap.DeviceID != "" {
+		if v, ok := accessoryCache.Load(c.hap.DeviceID); ok {
+			acc = v.(*hap.Accessory).Clone()
+			c.accCached = true
+		}
 	}
+	if acc == nil {
+		var err error
+		acc, err = c.hap.GetFirstAccessory()
+		if err != nil {
+			return nil
+		}
+		c.accCached = false
+	}
+	c.acc = acc
 
 	// Some cameras (ex. Logitech Circle 2) expose several RTP stream
 	// services and the first one is a stub: streaming status "unavailable"
@@ -109,6 +130,9 @@ func (c *Client) GetMedias() []*core.Media {
 	}
 	if !found {
 		return nil
+	}
+	if !c.accCached && c.hap.DeviceID != "" {
+		accessoryCache.Store(c.hap.DeviceID, acc.Clone())
 	}
 
 	c.SDP = fmt.Sprintf("%+v\n%+v", c.videoConfig, c.audioConfig)
@@ -199,7 +223,22 @@ func (c *Client) Start() error {
 	}
 	c.mu.Unlock()
 
-	stream, err := camera.PrepareStream(c.hap, c.videoSession, c.audioSession)
+	stream, err := camera.PrepareStreamWithAccessory(c.hap, c.acc, c.accCached, c.videoSession, c.audioSession)
+	if err != nil && c.accCached {
+		// Cached IIDs may be stale (e.g. after a camera firmware update);
+		// evict the entry and retry once with a fresh /accessories fetch.
+		if c.hap.DeviceID != "" {
+			accessoryCache.Delete(c.hap.DeviceID)
+		}
+		if fresh, ferr := c.hap.GetFirstAccessory(); ferr == nil {
+			if c.hap.DeviceID != "" {
+				accessoryCache.Store(c.hap.DeviceID, fresh.Clone())
+			}
+			c.acc = fresh
+			c.accCached = false
+			stream, err = camera.PrepareStreamWithAccessory(c.hap, fresh, false, c.videoSession, c.audioSession)
+		}
+	}
 	if err != nil {
 		return err
 	}

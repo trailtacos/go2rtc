@@ -2,6 +2,8 @@ package camera
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/hap"
@@ -17,13 +19,26 @@ type Stream struct {
 func PrepareStream(
 	client *hap.Client, videoSession, audioSession *srtp.Session,
 ) (*Stream, error) {
+	return PrepareStreamWithAccessory(client, nil, false, videoSession, audioSession)
+}
+
+func PrepareStreamWithAccessory(
+	client *hap.Client, acc *hap.Accessory, refreshStatus bool,
+	videoSession, audioSession *srtp.Session,
+) (*Stream, error) {
 	stream := &Stream{
 		id:     core.RandString(16, 0),
 		client: client,
 	}
 
-	if err := stream.GetFreeStream(); err != nil {
-		return nil, err
+	if acc != nil {
+		if err := stream.GetFreeStreamFromAccessory(acc, refreshStatus); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := stream.GetFreeStream(); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := stream.ExchangeEndpoints(videoSession, audioSession); err != nil {
@@ -104,19 +119,65 @@ func (s *Stream) GetFreeStream() error {
 		return err
 	}
 
+	return s.GetFreeStreamFromAccessory(acc, false)
+}
+
+// GetFreeStreamFromAccessory picks an available RTP streaming service from a
+// previously fetched accessory. When refreshStatus is true (cached accessory),
+// it refreshes only the StreamingStatus characteristics via a single compact
+// GET /characteristics call instead of re-fetching the entire /accessories tree.
+func (s *Stream) GetFreeStreamFromAccessory(acc *hap.Accessory, refreshStatus bool) error {
+	type slot struct {
+		srv  *hap.Service
+		char *hap.Character
+	}
+	var slots []slot
 	for _, srv := range acc.Services {
 		for _, char := range srv.Characters {
 			if char.Type == TypeStreamingStatus {
-				var status StreamingStatus
-				if err = char.ReadTLV8(&status); err != nil {
-					return err
-				}
-
-				if status.Status == StreamingStatusAvailable {
-					s.service = srv
-					return nil
-				}
+				slots = append(slots, slot{srv: srv, char: char})
 			}
+		}
+	}
+	if len(slots) == 0 {
+		return errors.New("hap: no free streams")
+	}
+
+	if refreshStatus {
+		aid := acc.AID
+		if aid == 0 {
+			aid = hap.DeviceAID
+		}
+		ids := make([]string, len(slots))
+		for i, sl := range slots {
+			ids[i] = fmt.Sprintf("%d.%d", aid, sl.char.IID)
+		}
+		chars, err := s.client.GetCharacters(strings.Join(ids, ","))
+		if err != nil {
+			return err
+		}
+		byIID := make(map[uint64]any, len(chars))
+		for _, ch := range chars {
+			byIID[ch.IID] = ch.Value
+		}
+		for _, sl := range slots {
+			if val, ok := byIID[sl.char.IID]; ok {
+				sl.char.Value = val
+			} else {
+				sl.char.Value = nil
+			}
+		}
+	}
+
+	for _, sl := range slots {
+		var status StreamingStatus
+		if err := sl.char.ReadTLV8(&status); err != nil {
+			return err
+		}
+
+		if status.Status == StreamingStatusAvailable {
+			s.service = sl.srv
+			return nil
 		}
 	}
 
