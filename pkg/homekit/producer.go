@@ -283,6 +283,9 @@ func (c *Client) Stop() error {
 	c.mu.Unlock()
 
 	if stream != nil {
+		if c.hap != nil && c.hap.Conn != nil {
+			_ = c.hap.Conn.SetDeadline(time.Now().Add(time.Second))
+		}
 		_ = stream.Close()
 	}
 
