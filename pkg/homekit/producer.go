@@ -145,13 +145,10 @@ func (c *Client) Start() error {
 	c.audioSession = &srtp.Session{Local: c.srtpEndpoint()}
 
 	var err error
-	c.stream, err = camera.NewStream(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
+	c.stream, err = camera.PrepareStream(c.hap, c.videoSession, c.audioSession)
 	if err != nil {
 		return err
 	}
-
-	c.srtp.AddSession(c.videoSession)
-	c.srtp.AddSession(c.audioSession)
 
 	deadline := time.NewTimer(core.ConnDeadline)
 
@@ -178,6 +175,17 @@ func (c *Client) Start() error {
 
 	if c.audioSession.OnReadRTP != nil {
 		c.audioSession.OnReadRTP = timekeeper(c.audioSession.OnReadRTP)
+	}
+
+	// Register SRTP sessions and open UDP BEFORE SessionCommandStart so we
+	// receive the camera's initial IDR keyframe instead of dropping it.
+	c.srtp.AddSession(c.videoSession)
+	c.srtp.AddSession(c.audioSession)
+
+	if err = c.stream.Start(videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate); err != nil {
+		c.srtp.DelSession(c.videoSession)
+		c.srtp.DelSession(c.audioSession)
+		return err
 	}
 
 	<-deadline.C
