@@ -69,6 +69,28 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 			buf = buf[: 0 : 512*1024]
 		}
 
+		// Cache in-band SPS/PPS so streams without sprop-parameter-sets
+		// (e.g. HomeKit) can recover if a later parameter-set packet is lost.
+		if len(payload) < PSMaxSize {
+			switch NALUType(payload) {
+			case NALUTypeSPS, NALUTypePPS:
+				for _, nalu := range SplitNALU(payload) {
+					if len(nalu) <= 4 {
+						continue
+					}
+					switch NALUType(nalu) {
+					case NALUTypeSPS:
+						sps = append(sps[:0], nalu[4:]...)
+					case NALUTypePPS:
+						pps = append(pps[:0], nalu[4:]...)
+					}
+				}
+				if len(sps) > 0 && len(pps) > 0 {
+					ps = JoinNALU(sps, pps)
+				}
+			}
+		}
+
 		// Fix TP-Link Tapo TC70: sends SPS and PPS with packet.Marker = true
 		// Reolink Duo 2: sends SPS with Marker and PPS without
 		if packet.Marker && len(payload) < PSMaxSize {

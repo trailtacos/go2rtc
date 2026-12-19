@@ -221,3 +221,40 @@ func TestRTPDepayFUA(t *testing.T) {
 		})
 	}
 }
+
+func TestRTPDepayCachesInBandParameterSets(t *testing.T) {
+	sps := []byte{0x67, 0x4D, 0x00, 0x28}
+	pps := []byte{0x68, 0xEE, 0x3C, 0x80}
+	idr := []byte{0x65, 0x88, 0x84}
+
+	// STAP-A containing SPS + PPS
+	stapA := []byte{24, 0, byte(len(sps))}
+	stapA = append(stapA, sps...)
+	stapA = append(stapA, 0, byte(len(pps)))
+	stapA = append(stapA, pps...)
+
+	var frames [][]byte
+	depay := RTPDepay(
+		&core.Codec{Name: core.CodecH264, ClockRate: 90000}, // no sprop-parameter-sets
+		func(pkt *core.Packet) {
+			frames = append(frames, append([]byte(nil), pkt.Payload...))
+		},
+	)
+
+	// 1. First IDR preceded by STAP-A (SPS+PPS)
+	depay(&rtp.Packet{Header: rtp.Header{SequenceNumber: 1, Timestamp: 1000, Marker: false}, Payload: stapA})
+	depay(&rtp.Packet{Header: rtp.Header{SequenceNumber: 2, Timestamp: 1000, Marker: true}, Payload: idr})
+
+	// 2. Second IDR arrives WITHOUT SPS/PPS (e.g. STAP-A lost over UDP)
+	depay(&rtp.Packet{Header: rtp.Header{SequenceNumber: 10, Timestamp: 2000, Marker: true}, Payload: idr})
+
+	if len(frames) != 2 {
+		t.Fatalf("got %d frames, want 2", len(frames))
+	}
+	wantTypes := []byte{NALUTypeSPS, NALUTypePPS, NALUTypeIFrame}
+	for i, frame := range frames {
+		if got := NALUTypes(frame); !reflect.DeepEqual(got, wantTypes) {
+			t.Fatalf("frame[%d] NALUTypes = %v, want %v", i, got, wantTypes)
+		}
+	}
+}
