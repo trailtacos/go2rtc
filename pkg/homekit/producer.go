@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -27,7 +28,10 @@ type Client struct {
 	videoSession *srtp.Session
 	audioSession *srtp.Session
 
-	stream *camera.Stream
+	stream   *camera.Stream
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	mu       sync.Mutex
 
 	MaxWidth  int `json:"-"`
 	MaxHeight int `json:"-"`
@@ -49,8 +53,9 @@ func Dial(rawURL string, server *srtp.Server) (*Client, error) {
 			Source:     rawURL,
 			Transport:  conn,
 		},
-		hap:  conn,
-		srtp: server,
+		hap:    conn,
+		srtp:   server,
+		stopCh: make(chan struct{}),
 	}
 
 	return client, nil
@@ -141,19 +146,24 @@ func (c *Client) Start() error {
 	audioTrack := c.trackByKind(core.KindAudio)
 	audioCodec := trackToAudio(audioTrack, &c.audioConfig.Codecs[0])
 
+	c.mu.Lock()
 	c.videoSession = &srtp.Session{Local: c.srtpEndpoint()}
 	c.audioSession = &srtp.Session{Local: c.srtpEndpoint()}
+	c.mu.Unlock()
 
-	var err error
-	c.stream, err = camera.NewStream(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
+	stream, err := camera.NewStream(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	c.stream = stream
+	c.mu.Unlock()
 
 	c.srtp.AddSession(c.videoSession)
 	c.srtp.AddSession(c.audioSession)
 
 	deadline := time.NewTimer(core.ConnDeadline)
+	defer deadline.Stop()
 
 	if videoTrack != nil {
 		c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
@@ -180,17 +190,41 @@ func (c *Client) Start() error {
 		c.audioSession.OnReadRTP = timekeeper(c.audioSession.OnReadRTP)
 	}
 
-	<-deadline.C
+	select {
+	case <-deadline.C:
+	case <-c.stopCh:
+	}
 
 	return nil
 }
 
 func (c *Client) Stop() error {
-	if c.videoSession != nil && c.videoSession.Remote != nil {
-		c.srtp.DelSession(c.videoSession)
+	if c == nil {
+		return nil
 	}
-	if c.audioSession != nil && c.audioSession.Remote != nil {
-		c.srtp.DelSession(c.audioSession)
+
+	c.stopOnce.Do(func() {
+		if c.stopCh != nil {
+			close(c.stopCh)
+		}
+	})
+
+	c.mu.Lock()
+	stream := c.stream
+	c.stream = nil
+	vSess := c.videoSession
+	aSess := c.audioSession
+	c.mu.Unlock()
+
+	if stream != nil {
+		_ = stream.Close()
+	}
+
+	if vSess != nil && vSess.Remote != nil {
+		c.srtp.DelSession(vSess)
+	}
+	if aSess != nil && aSess.Remote != nil {
+		c.srtp.DelSession(aSess)
 	}
 
 	return c.Connection.Stop()
