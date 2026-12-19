@@ -123,7 +123,7 @@ func depay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 	switch codec.Name {
 	case core.CodecH264:
 		if codec.IsRTP() {
-			return h264.RTPDepay(codec, handler)
+			return h264.RTPDepayTolerant(codec, handler)
 		}
 		return h264.RepairAVCC(codec, handler)
 
