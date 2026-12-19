@@ -77,7 +77,7 @@ func trackToVideo(track *core.Receiver, video0 *camera.VideoCodecConfiguration, 
 		profile := h264.GetProfileLevelID(track.Codec.FmtpLine)
 
 		for i, s := range videoProfiles {
-			if s == profile[:4] {
+			if s[:2] == profile[:2] {
 				profileID = byte(i)
 				break
 			}
