@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/hap"
 	"github.com/AlexxIT/go2rtc/pkg/hap/camera"
+	"github.com/AlexxIT/go2rtc/pkg/opus"
 	"github.com/AlexxIT/go2rtc/pkg/srtp"
 	"github.com/pion/rtp"
 )
@@ -28,6 +30,7 @@ type Client struct {
 	audioSession *srtp.Session
 
 	stream *camera.Stream
+	mu     sync.Mutex
 
 	MaxWidth  int `json:"-"`
 	MaxHeight int `json:"-"`
@@ -123,15 +126,54 @@ func (c *Client) GetMedias() []*core.Media {
 		},
 	}
 
+	// Expose two-way audio backchannel if the accessory has a Speaker service
+	// (HAP type "113") and supports Opus audio.
+	if acc.GetService("113") != nil {
+		for _, ac := range c.audioConfig.Codecs {
+			if ac.CodecType == camera.AudioCodecTypeOpus {
+				c.Medias = append(c.Medias, &core.Media{
+					Kind:      core.KindAudio,
+					Direction: core.DirectionSendonly,
+					Codecs: []*core.Codec{
+						{Name: core.CodecOpus},
+					},
+				})
+				break
+			}
+		}
+	}
+
 	return c.Medias
 }
 
+func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiver) error {
+	sender := core.NewSender(media, codec)
+	sender.Handler = func(packet *rtp.Packet) {
+		c.mu.Lock()
+		sess := c.audioSession
+		c.mu.Unlock()
+		if sess != nil {
+			if n, err := sess.WriteRTP(packet); err == nil {
+				c.Send += n
+			}
+		}
+	}
+
+	if codec.Name == core.CodecOpus {
+		sender.Handler = opus.RepackToHAP(20, sender.Handler)
+	}
+
+	sender.HandleRTP(track)
+	c.Senders = append(c.Senders, sender)
+	return nil
+}
+
 func (c *Client) Start() error {
-	if c.Receivers == nil {
+	if len(c.Receivers) == 0 && len(c.Senders) == 0 {
 		return errors.New("producer without tracks")
 	}
 
-	if c.Receivers[0].Codec.Name == core.CodecJPEG {
+	if len(c.Receivers) > 0 && c.Receivers[0].Codec.Name == core.CodecJPEG {
 		return c.startMJPEG()
 	}
 
@@ -141,8 +183,18 @@ func (c *Client) Start() error {
 	audioTrack := c.trackByKind(core.KindAudio)
 	audioCodec := trackToAudio(audioTrack, &c.audioConfig.Codecs[0])
 
-	c.videoSession = &srtp.Session{Local: c.srtpEndpoint()}
-	c.audioSession = &srtp.Session{Local: c.srtpEndpoint()}
+	c.mu.Lock()
+	c.videoSession = &srtp.Session{
+		Local:        c.srtpEndpoint(),
+		PayloadType:  99,
+		RTCPInterval: 500 * time.Millisecond,
+	}
+	c.audioSession = &srtp.Session{
+		Local:        c.srtpEndpoint(),
+		PayloadType:  110,
+		RTCPInterval: 5 * time.Second,
+	}
+	c.mu.Unlock()
 
 	var err error
 	c.stream, err = camera.NewStream(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
@@ -168,11 +220,16 @@ func (c *Client) Start() error {
 				c.Recv += len(packet.Payload)
 			}
 		}
-	} else {
+	} else if audioTrack != nil {
 		c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
 			deadline.Reset(core.ConnDeadline)
 			audioTrack.WriteRTP(packet)
 			c.Recv += len(packet.Payload)
+		}
+	} else {
+		// Backchannel-only session: keep alive on incoming audio RTP.
+		c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
+			deadline.Reset(core.ConnDeadline)
 		}
 	}
 

@@ -2,6 +2,7 @@ package srtp
 
 import (
 	"net"
+	"sync"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -23,6 +24,7 @@ type Session struct {
 	PayloadType  uint8
 	RTCPInterval time.Duration
 
+	writeMu    sync.Mutex
 	senderRTCP rtcp.SenderReport
 	senderTime time.Time
 }
@@ -69,14 +71,19 @@ func (s *Session) init() error {
 }
 
 func (s *Session) WriteRTP(packet *rtp.Packet) (int, error) {
-	if s.Local.srtp == nil {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if s.Local == nil || s.Local.srtp == nil || s.Remote == nil || s.Remote.addr == nil || s.conn == nil {
 		return 0, nil // before init call
 	}
 
-	if now := time.Now(); now.After(s.senderTime) {
-		s.senderRTCP.NTPTime = uint64(now.UnixNano())
-		s.senderTime = now.Add(s.RTCPInterval)
-		_, _ = s.WriteRTCP(&s.senderRTCP)
+	if s.RTCPInterval > 0 {
+		if now := time.Now(); now.After(s.senderTime) {
+			s.senderRTCP.NTPTime = uint64(now.UnixNano())
+			s.senderTime = now.Add(s.RTCPInterval)
+			_, _ = s.writeRTCP(&s.senderRTCP)
+		}
 	}
 
 	clone := rtp.Packet{
@@ -108,6 +115,16 @@ func (s *Session) WriteRTP(packet *rtp.Packet) (int, error) {
 }
 
 func (s *Session) WriteRTCP(packet rtcp.Packet) (int, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	return s.writeRTCP(packet)
+}
+
+func (s *Session) writeRTCP(packet rtcp.Packet) (int, error) {
+	if s.Local == nil || s.Local.srtp == nil || s.Remote == nil || s.Remote.addr == nil || s.conn == nil {
+		return 0, nil
+	}
 	b, err := packet.Marshal()
 	if err != nil {
 		return 0, err
