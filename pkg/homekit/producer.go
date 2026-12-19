@@ -177,7 +177,12 @@ func (c *Client) Start() error {
 	}
 
 	if c.audioSession.OnReadRTP != nil {
-		c.audioSession.OnReadRTP = timekeeper(c.audioSession.OnReadRTP)
+		if audioCodec.CodecType == camera.AudioCodecTypeOpus {
+			hapRate := audioSampleRates[audioCodec.CodecParams[0].SampleRate[0]]
+			c.audioSession.OnReadRTP = opusTimestampScaler(hapRate, c.audioSession.OnReadRTP)
+		} else {
+			c.audioSession.OnReadRTP = timekeeper(c.audioSession.OnReadRTP)
+		}
 	}
 
 	<-deadline.C
@@ -231,6 +236,34 @@ func (c *Client) srtpEndpoint() *srtp.Endpoint {
 		MasterKey:  []byte(core.RandString(16, 0)),
 		MasterSalt: []byte(core.RandString(14, 0)),
 		SSRC:       rand.Uint32(),
+	}
+}
+
+// opusTimestampScaler converts HAP RFC 3550 Opus timestamps (8/16/24 kHz)
+// to RFC 7587 48 kHz Opus RTP timestamps without dropping packets.
+func opusTimestampScaler(hapSampleRate uint32, handler core.HandlerFunc) core.HandlerFunc {
+	scale := uint32(1)
+	if hapSampleRate > 0 && 48000%hapSampleRate == 0 {
+		scale = 48000 / hapSampleRate
+	}
+
+	var initialized bool
+	var prevTS uint32
+	var outTS uint32
+
+	return func(packet *rtp.Packet) {
+		if !initialized {
+			prevTS = packet.Timestamp
+			outTS = packet.Timestamp * scale
+			initialized = true
+		} else {
+			delta := packet.Timestamp - prevTS
+			prevTS = packet.Timestamp
+			outTS += delta * scale
+		}
+
+		packet.Timestamp = outTS
+		handler(packet)
 	}
 }
 
