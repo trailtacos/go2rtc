@@ -90,18 +90,26 @@ func (c *Client) Dial() (err error) {
 		return errors.New("hap: can't dial witout client_id or client_private")
 	}
 
-	// update device address (host and/or port) before dial
-	_ = mdns.QueryOrDiscovery(c.DeviceHost(), mdns.ServiceHAP, func(entry *mdns.ServiceEntry) bool {
-		if entry.Complete() && entry.Info["id"] == c.DeviceID {
-			c.DeviceAddress = entry.Addr()
-			return true
-		}
-		return false
-	})
+	// Try direct TCP dial first when an address is already known;
+	// only fall back to mDNS discovery if the direct dial fails
+	// (e.g. IP/port changed via DHCP). This avoids a multi-second
+	// mDNS timeout on every connect across VLANs or static IPs.
+	if c.DeviceAddress != "" {
+		c.Conn, err = net.DialTimeout("tcp", c.DeviceAddress, ConnDialTimeout)
+	}
+	if c.Conn == nil {
+		_ = mdns.QueryOrDiscovery(c.DeviceHost(), mdns.ServiceHAP, func(entry *mdns.ServiceEntry) bool {
+			if entry.Complete() && entry.Info["id"] == c.DeviceID {
+				c.DeviceAddress = entry.Addr()
+				return true
+			}
+			return false
+		})
 
-	// TODO: close conn on error
-	if c.Conn, err = net.DialTimeout("tcp", c.DeviceAddress, ConnDialTimeout); err != nil {
-		return
+		// TODO: close conn on error
+		if c.Conn, err = net.DialTimeout("tcp", c.DeviceAddress, ConnDialTimeout); err != nil {
+			return
+		}
 	}
 
 	c.reader = bufio.NewReader(c.Conn)

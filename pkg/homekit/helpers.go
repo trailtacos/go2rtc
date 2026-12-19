@@ -45,11 +45,27 @@ func audioToMedia(codecs []camera.AudioCodecConfiguration) *core.Media {
 		Kind: core.KindAudio, Direction: core.DirectionRecvonly,
 	}
 
+	opusAdded := false
 	for _, codec := range codecs {
+		codecName := audioCodecs[codec.CodecType]
 		for _, param := range codec.CodecParams {
+			if codecName == core.CodecOpus {
+				// RFC 7587: Opus RTP always uses 48000 Hz / 2 channels in SDP
+				// regardless of the encoded bandwidth (e.g. 16 kHz mono wideband).
+				if !opusAdded {
+					media.Codecs = append(media.Codecs, &core.Codec{
+						Name:      core.CodecOpus,
+						ClockRate: 48000,
+						Channels:  2,
+					})
+					opusAdded = true
+				}
+				continue
+			}
+
 			for _, sampleRate := range param.SampleRate {
 				mediaCodec := &core.Codec{
-					Name:      audioCodecs[codec.CodecType],
+					Name:      codecName,
 					ClockRate: audioSampleRates[sampleRate],
 					Channels:  param.Channels,
 				}
@@ -118,11 +134,9 @@ func trackToVideo(track *core.Receiver, video0 *camera.VideoCodecConfiguration, 
 func trackToAudio(track *core.Receiver, audio0 *camera.AudioCodecConfiguration) *camera.AudioCodecConfiguration {
 	codecType := audio0.CodecType
 	channels := audio0.CodecParams[0].Channels
-	sampleRate := audio0.CodecParams[0].SampleRate[0]
+	sampleRate := slices.Max(audio0.CodecParams[0].SampleRate)
 
 	if track != nil {
-		channels = uint8(track.Codec.Channels)
-
 		for i, s := range audioCodecs {
 			if s == track.Codec.Name {
 				codecType = byte(i)
@@ -130,10 +144,16 @@ func trackToAudio(track *core.Receiver, audio0 *camera.AudioCodecConfiguration) 
 			}
 		}
 
-		for i, s := range audioSampleRates {
-			if s == track.Codec.ClockRate {
-				sampleRate = byte(i)
-				break
+		// Opus is advertised as RFC 7587 OPUS/48000/2, so preserve the
+		// camera's native HAP channel count and supported sample rate.
+		if track.Codec.Name != core.CodecOpus {
+			channels = uint8(track.Codec.Channels)
+
+			for i, s := range audioSampleRates {
+				if s == track.Codec.ClockRate {
+					sampleRate = byte(i)
+					break
+				}
 			}
 		}
 	}

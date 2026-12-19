@@ -2,6 +2,7 @@ package srtp
 
 import (
 	"net"
+	"sync"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -23,8 +24,18 @@ type Session struct {
 	PayloadType  uint8
 	RTCPInterval time.Duration
 
+	writeMu    sync.Mutex
 	senderRTCP rtcp.SenderReport
 	senderTime time.Time
+
+	// RFC 3550 reception stats (only touched by Server.handle goroutine)
+	recvInit      bool
+	baseSeq       uint32
+	maxSeq        uint16
+	cycles        uint32
+	received      uint32
+	expectedPrior uint32
+	receivedPrior uint32
 }
 
 type Endpoint struct {
@@ -69,14 +80,19 @@ func (s *Session) init() error {
 }
 
 func (s *Session) WriteRTP(packet *rtp.Packet) (int, error) {
-	if s.Local.srtp == nil {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if s.Local == nil || s.Local.srtp == nil || s.Remote == nil || s.Remote.addr == nil || s.conn == nil {
 		return 0, nil // before init call
 	}
 
-	if now := time.Now(); now.After(s.senderTime) {
-		s.senderRTCP.NTPTime = uint64(now.UnixNano())
-		s.senderTime = now.Add(s.RTCPInterval)
-		_, _ = s.WriteRTCP(&s.senderRTCP)
+	if s.RTCPInterval > 0 {
+		if now := time.Now(); now.After(s.senderTime) {
+			s.senderRTCP.NTPTime = uint64(now.UnixNano())
+			s.senderTime = now.Add(s.RTCPInterval)
+			_, _ = s.writeRTCP(&s.senderRTCP)
+		}
 	}
 
 	clone := rtp.Packet{
@@ -108,6 +124,16 @@ func (s *Session) WriteRTP(packet *rtp.Packet) (int, error) {
 }
 
 func (s *Session) WriteRTCP(packet rtcp.Packet) (int, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	return s.writeRTCP(packet)
+}
+
+func (s *Session) writeRTCP(packet rtcp.Packet) (int, error) {
+	if s.Local == nil || s.Local.srtp == nil || s.Remote == nil || s.Remote.addr == nil || s.conn == nil {
+		return 0, nil
+	}
 	b, err := packet.Marshal()
 	if err != nil {
 		return 0, err
@@ -131,6 +157,23 @@ func (s *Session) ReadRTP(b []byte) {
 		return
 	}
 
+	seq := packet.SequenceNumber
+	if !s.recvInit {
+		s.recvInit = true
+		s.baseSeq = uint32(seq)
+		s.maxSeq = seq
+		s.received = 1
+	} else {
+		diff := int16(seq - s.maxSeq)
+		if diff > 0 {
+			if seq < s.maxSeq {
+				s.cycles += 1 << 16
+			}
+			s.maxSeq = seq
+		}
+		s.received++
+	}
+
 	if s.OnReadRTP != nil {
 		s.OnReadRTP(packet)
 	}
@@ -143,18 +186,51 @@ func (s *Session) ReadRTCP(b []byte) {
 		return
 	}
 
-	//packets, err := rtcp.Unmarshal(b)
-	//if err != nil {
-	//	return
-	//}
-	//if report, ok := packets[0].(*rtcp.SenderReport); ok {
-	//	log.Printf("[srtp] rtcp type=%d report=%v", header.Type, report)
-	//}
-
 	if header.Type != rtcp.TypeSenderReport {
 		return
 	}
 
 	receiverRTCP := rtcp.ReceiverReport{SSRC: s.Local.SSRC}
+
+	if s.recvInit {
+		var lsr uint32
+		if packets, err := rtcp.Unmarshal(b); err == nil && len(packets) > 0 {
+			if sr, ok := packets[0].(*rtcp.SenderReport); ok {
+				lsr = uint32((sr.NTPTime >> 16) & 0xFFFFFFFF)
+			}
+		}
+
+		extMax := s.cycles | uint32(s.maxSeq)
+		expected := extMax - s.baseSeq + 1
+		var totalLost uint32
+		if expected > s.received {
+			totalLost = expected - s.received
+			if totalLost > 0x00FFFFFF {
+				totalLost = 0x00FFFFFF
+			}
+		}
+
+		expectedInterval := expected - s.expectedPrior
+		s.expectedPrior = expected
+		receivedInterval := s.received - s.receivedPrior
+		s.receivedPrior = s.received
+
+		var fracLost uint8
+		if expectedInterval > 0 && expectedInterval > receivedInterval {
+			lostInterval := expectedInterval - receivedInterval
+			fracLost = uint8((lostInterval << 8) / expectedInterval)
+		}
+
+		receiverRTCP.Reports = []rtcp.ReceptionReport{
+			{
+				SSRC:               s.Remote.SSRC,
+				FractionLost:       fracLost,
+				TotalLost:          totalLost,
+				LastSequenceNumber: extMax,
+				LastSenderReport:   lsr,
+			},
+		}
+	}
+
 	_, _ = s.WriteRTCP(&receiverRTCP)
 }

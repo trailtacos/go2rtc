@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/hap"
 	"github.com/AlexxIT/go2rtc/pkg/hap/camera"
+	"github.com/AlexxIT/go2rtc/pkg/opus"
 	"github.com/AlexxIT/go2rtc/pkg/srtp"
 	"github.com/pion/rtp"
 )
@@ -27,7 +29,10 @@ type Client struct {
 	videoSession *srtp.Session
 	audioSession *srtp.Session
 
-	stream *camera.Stream
+	stream   *camera.Stream
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	mu       sync.Mutex
 
 	MaxWidth  int `json:"-"`
 	MaxHeight int `json:"-"`
@@ -49,8 +54,9 @@ func Dial(rawURL string, server *srtp.Server) (*Client, error) {
 			Source:     rawURL,
 			Transport:  conn,
 		},
-		hap:  conn,
-		srtp: server,
+		hap:    conn,
+		srtp:   server,
+		stopCh: make(chan struct{}),
 	}
 
 	return client, nil
@@ -123,15 +129,54 @@ func (c *Client) GetMedias() []*core.Media {
 		},
 	}
 
+	// Expose two-way audio backchannel if the accessory has a Speaker service
+	// (HAP type "113") and supports Opus audio.
+	if acc.GetService("113") != nil {
+		for _, ac := range c.audioConfig.Codecs {
+			if ac.CodecType == camera.AudioCodecTypeOpus {
+				c.Medias = append(c.Medias, &core.Media{
+					Kind:      core.KindAudio,
+					Direction: core.DirectionSendonly,
+					Codecs: []*core.Codec{
+						{Name: core.CodecOpus},
+					},
+				})
+				break
+			}
+		}
+	}
+
 	return c.Medias
 }
 
+func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiver) error {
+	sender := core.NewSender(media, codec)
+	sender.Handler = func(packet *rtp.Packet) {
+		c.mu.Lock()
+		sess := c.audioSession
+		c.mu.Unlock()
+		if sess != nil {
+			if n, err := sess.WriteRTP(packet); err == nil {
+				c.Send += n
+			}
+		}
+	}
+
+	if codec.Name == core.CodecOpus {
+		sender.Handler = opus.RepackToHAP(20, sender.Handler)
+	}
+
+	sender.HandleRTP(track)
+	c.Senders = append(c.Senders, sender)
+	return nil
+}
+
 func (c *Client) Start() error {
-	if c.Receivers == nil {
+	if len(c.Receivers) == 0 && len(c.Senders) == 0 {
 		return errors.New("producer without tracks")
 	}
 
-	if c.Receivers[0].Codec.Name == core.CodecJPEG {
+	if len(c.Receivers) > 0 && c.Receivers[0].Codec.Name == core.CodecJPEG {
 		return c.startMJPEG()
 	}
 
@@ -141,19 +186,29 @@ func (c *Client) Start() error {
 	audioTrack := c.trackByKind(core.KindAudio)
 	audioCodec := trackToAudio(audioTrack, &c.audioConfig.Codecs[0])
 
-	c.videoSession = &srtp.Session{Local: c.srtpEndpoint()}
-	c.audioSession = &srtp.Session{Local: c.srtpEndpoint()}
+	c.mu.Lock()
+	c.videoSession = &srtp.Session{
+		Local:        c.srtpEndpoint(),
+		PayloadType:  99,
+		RTCPInterval: 500 * time.Millisecond,
+	}
+	c.audioSession = &srtp.Session{
+		Local:        c.srtpEndpoint(),
+		PayloadType:  110,
+		RTCPInterval: 5 * time.Second,
+	}
+	c.mu.Unlock()
 
-	var err error
-	c.stream, err = camera.NewStream(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
+	stream, err := camera.PrepareStream(c.hap, c.videoSession, c.audioSession)
 	if err != nil {
 		return err
 	}
-
-	c.srtp.AddSession(c.videoSession)
-	c.srtp.AddSession(c.audioSession)
+	c.mu.Lock()
+	c.stream = stream
+	c.mu.Unlock()
 
 	deadline := time.NewTimer(core.ConnDeadline)
+	defer deadline.Stop()
 
 	if videoTrack != nil {
 		c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
@@ -168,29 +223,74 @@ func (c *Client) Start() error {
 				c.Recv += len(packet.Payload)
 			}
 		}
-	} else {
+	} else if audioTrack != nil {
 		c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
 			deadline.Reset(core.ConnDeadline)
 			audioTrack.WriteRTP(packet)
 			c.Recv += len(packet.Payload)
 		}
+	} else {
+		// Backchannel-only session: keep alive on incoming audio/video RTP.
+		c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
+			deadline.Reset(core.ConnDeadline)
+		}
 	}
 
 	if c.audioSession.OnReadRTP != nil {
-		c.audioSession.OnReadRTP = timekeeper(c.audioSession.OnReadRTP)
+		if audioCodec.CodecType == camera.AudioCodecTypeOpus {
+			hapRate := audioSampleRates[audioCodec.CodecParams[0].SampleRate[0]]
+			c.audioSession.OnReadRTP = opusTimestampScaler(hapRate, c.audioSession.OnReadRTP)
+		} else {
+			c.audioSession.OnReadRTP = timekeeper(c.audioSession.OnReadRTP)
+		}
 	}
 
-	<-deadline.C
+	// Register SRTP sessions and open UDP BEFORE SessionCommandStart so we
+	// receive the camera's initial IDR keyframe instead of dropping it.
+	c.srtp.AddSession(c.videoSession)
+	c.srtp.AddSession(c.audioSession)
+
+	if err = c.stream.Start(videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate); err != nil {
+		c.srtp.DelSession(c.videoSession)
+		c.srtp.DelSession(c.audioSession)
+		return err
+	}
+
+	select {
+	case <-deadline.C:
+	case <-c.stopCh:
+	}
 
 	return nil
 }
 
 func (c *Client) Stop() error {
-	if c.videoSession != nil && c.videoSession.Remote != nil {
-		c.srtp.DelSession(c.videoSession)
+	if c == nil {
+		return nil
 	}
-	if c.audioSession != nil && c.audioSession.Remote != nil {
-		c.srtp.DelSession(c.audioSession)
+
+	c.stopOnce.Do(func() {
+		if c.stopCh != nil {
+			close(c.stopCh)
+		}
+	})
+
+	c.mu.Lock()
+	stream := c.stream
+	c.stream = nil
+	vSess := c.videoSession
+	aSess := c.audioSession
+	c.mu.Unlock()
+
+	if stream != nil {
+		_ = stream.Close()
+	}
+
+	if vSess != nil && vSess.Remote != nil {
+		c.srtp.DelSession(vSess)
+	}
+	if aSess != nil && aSess.Remote != nil {
+		c.srtp.DelSession(aSess)
 	}
 
 	return c.Connection.Stop()
@@ -231,6 +331,34 @@ func (c *Client) srtpEndpoint() *srtp.Endpoint {
 		MasterKey:  []byte(core.RandString(16, 0)),
 		MasterSalt: []byte(core.RandString(14, 0)),
 		SSRC:       rand.Uint32(),
+	}
+}
+
+// opusTimestampScaler converts HAP RFC 3550 Opus timestamps (8/16/24 kHz)
+// to RFC 7587 48 kHz Opus RTP timestamps without dropping packets.
+func opusTimestampScaler(hapSampleRate uint32, handler core.HandlerFunc) core.HandlerFunc {
+	scale := uint32(1)
+	if hapSampleRate > 0 && 48000%hapSampleRate == 0 {
+		scale = 48000 / hapSampleRate
+	}
+
+	var initialized bool
+	var prevTS uint32
+	var outTS uint32
+
+	return func(packet *rtp.Packet) {
+		if !initialized {
+			prevTS = packet.Timestamp
+			outTS = packet.Timestamp * scale
+			initialized = true
+		} else {
+			delta := packet.Timestamp - prevTS
+			prevTS = packet.Timestamp
+			outTS += delta * scale
+		}
+
+		packet.Timestamp = outTS
+		handler(packet)
 	}
 }
 

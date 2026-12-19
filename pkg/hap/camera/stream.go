@@ -14,9 +14,8 @@ type Stream struct {
 	service *hap.Service
 }
 
-func NewStream(
-	client *hap.Client, videoCodec *VideoCodecConfiguration, audioCodec *AudioCodecConfiguration,
-	videoSession, audioSession *srtp.Session, bitrate int,
+func PrepareStream(
+	client *hap.Client, videoSession, audioSession *srtp.Session,
 ) (*Stream, error) {
 	stream := &Stream{
 		id:     core.RandString(16, 0),
@@ -31,6 +30,13 @@ func NewStream(
 		return nil, err
 	}
 
+	return stream, nil
+}
+
+func (s *Stream) Start(
+	videoCodec *VideoCodecConfiguration, audioCodec *AudioCodecConfiguration,
+	videoSession, audioSession *srtp.Session, bitrate int,
+) error {
 	if bitrate != 0 {
 		bitrate /= 1024 // convert bps to kbps
 	} else {
@@ -65,17 +71,27 @@ func NewStream(
 
 	config := &SelectedStreamConfiguration{
 		Control: SessionControl{
-			SessionID: stream.id,
+			SessionID: s.id,
 			Command:   SessionCommandStart,
 		},
 		VideoCodec: *videoCodec,
 		AudioCodec: *audioCodec,
 	}
 
-	if err := stream.SetStreamConfig(config); err != nil {
+	return s.SetStreamConfig(config)
+}
+
+func NewStream(
+	client *hap.Client, videoCodec *VideoCodecConfiguration, audioCodec *AudioCodecConfiguration,
+	videoSession, audioSession *srtp.Session, bitrate int,
+) (*Stream, error) {
+	stream, err := PrepareStream(client, videoSession, audioSession)
+	if err != nil {
 		return nil, err
 	}
-
+	if err = stream.Start(videoCodec, audioCodec, videoSession, audioSession, bitrate); err != nil {
+		return nil, err
+	}
 	return stream, nil
 }
 
@@ -166,11 +182,7 @@ func (s *Stream) SetStreamConfig(config *SelectedStreamConfiguration) error {
 	if err := char.Write(config); err != nil {
 		return err
 	}
-	if err := s.client.PutCharacters(char); err != nil {
-		return err
-	}
-
-	return s.client.GetCharacter(char)
+	return s.client.PutCharacters(char)
 }
 
 func (s *Stream) Close() error {

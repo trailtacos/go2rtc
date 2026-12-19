@@ -5,6 +5,8 @@ import (
 	"net"
 	"strconv"
 	"sync"
+
+	"github.com/pion/rtcp"
 )
 
 type Server struct {
@@ -44,15 +46,31 @@ func (s *Server) AddSession(session *Session) {
 		if s.conn, err = net.ListenPacket("udp", s.address); err != nil {
 			return
 		}
-		go s.handle()
+		// Large socket receive buffer to absorb bursty HomeKit H.264 IDR frames
+		// (100-350 KB transmitted over tens of milliseconds).
+		if uc, ok := s.conn.(*net.UDPConn); ok {
+			_ = uc.SetReadBuffer(4 * 1024 * 1024)
+		}
+		go s.handle(s.conn)
 	}
 
 	session.conn = s.conn
 
 	s.sessions[session.Remote.SSRC] = session
+
+	// Send an initial RTCP Receiver Report to the remote RTP port.
+	// Signals controller readiness and opens stateful firewall return paths across VLANs.
+	if session.Remote != nil && session.Remote.addr != nil {
+		rr := &rtcp.ReceiverReport{SSRC: session.Local.SSRC}
+		_, _ = session.WriteRTCP(rr)
+	}
 }
 
 func (s *Server) DelSession(session *Session) {
+	if session == nil || session.Remote == nil {
+		return
+	}
+
 	s.mu.Lock()
 
 	delete(s.sessions, session.Remote.SSRC)
@@ -60,6 +78,7 @@ func (s *Server) DelSession(session *Session) {
 	// check s.conn for https://github.com/AlexxIT/go2rtc/issues/734
 	if len(s.sessions) == 0 && s.conn != nil {
 		_ = s.conn.Close()
+		s.conn = nil
 	}
 
 	s.mu.Unlock()
@@ -72,12 +91,15 @@ func (s *Server) GetSession(ssrc uint32) (session *Session) {
 	return
 }
 
-func (s *Server) handle() error {
-	b := make([]byte, 2048)
+func (s *Server) handle(conn net.PacketConn) error {
+	b := make([]byte, 4096)
 	for {
-		n, _, err := s.conn.ReadFrom(b)
+		n, _, err := conn.ReadFrom(b)
 		if err != nil {
 			return err
+		}
+		if n < 12 {
+			continue
 		}
 
 		// Multiplexing RTP Data and Control Packets on a Single Port
