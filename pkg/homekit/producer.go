@@ -1,14 +1,18 @@
 package homekit
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/h264"
 	"github.com/AlexxIT/go2rtc/pkg/hap"
 	"github.com/AlexxIT/go2rtc/pkg/hap/camera"
 	"github.com/AlexxIT/go2rtc/pkg/opus"
@@ -21,6 +25,12 @@ import (
 // the small StreamingStatus characteristics instead of fetching /accessories
 // twice per cold start.
 var accessoryCache sync.Map // string (device_id) -> *hap.Accessory
+
+// spropCache caches the last observed H.264 SPS/PPS pair ("<b64sps>,<b64pps>")
+// per device_id + requested max resolution so RTSP/WebRTC consumers (such as
+// ffmpeg) receive sprop-parameter-sets immediately in SDP without waiting for
+// an in-band keyframe probe.
+var spropCache sync.Map // string ("device_id|WxH") -> string
 
 // Deprecated: rename to Producer
 type Client struct {
@@ -137,8 +147,20 @@ func (c *Client) GetMedias() []*core.Media {
 
 	c.SDP = fmt.Sprintf("%+v\n%+v", c.videoConfig, c.audioConfig)
 
+	videoMedia := videoToMedia(c.videoConfig.Codecs)
+	if key := c.spropCacheKey(); key != "" {
+		if v, ok := spropCache.Load(key); ok {
+			sprop := v.(string)
+			for _, codec := range videoMedia.Codecs {
+				if codec.Name == core.CodecH264 && !strings.Contains(codec.FmtpLine, "sprop-parameter-sets=") {
+					codec.FmtpLine = "packetization-mode=1;" + codec.FmtpLine + ";sprop-parameter-sets=" + sprop
+				}
+			}
+		}
+	}
+
 	c.Medias = []*core.Media{
-		videoToMedia(c.videoConfig.Codecs),
+		videoMedia,
 		audioToMedia(c.audioConfig.Codecs),
 		{
 			Kind:      core.KindVideo,
@@ -250,8 +272,23 @@ func (c *Client) Start() error {
 	defer deadline.Stop()
 
 	if videoTrack != nil {
+		spropKey := c.spropCacheKey()
+		var spsBuf, ppsBuf []byte
+		var lastSprop string
+
 		c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
 			deadline.Reset(core.ConnDeadline)
+			if spropKey != "" && len(packet.Payload) >= 2 {
+				if nt := packet.Payload[0] & 0x1F; nt == h264.NALUTypeSPS || nt == h264.NALUTypePPS || nt == 24 {
+					if extractRTPParamSets(packet.Payload, &spsBuf, &ppsBuf) && len(spsBuf) > 0 && len(ppsBuf) > 0 {
+						sprop := base64.StdEncoding.EncodeToString(spsBuf) + "," + base64.StdEncoding.EncodeToString(ppsBuf)
+						if sprop != lastSprop {
+							lastSprop = sprop
+							spropCache.Store(spropKey, sprop)
+						}
+					}
+				}
+			}
 			videoTrack.WriteRTP(packet)
 			c.Recv += len(packet.Payload)
 		}
@@ -364,6 +401,55 @@ func (c *Client) startMJPEG() error {
 		}
 		receiver.WriteRTP(packet)
 	}
+}
+
+func (c *Client) spropCacheKey() string {
+	if c.hap == nil || c.hap.DeviceID == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s|%dx%d", c.hap.DeviceID, c.MaxWidth, c.MaxHeight)
+}
+
+// extractRTPParamSets extracts H.264 SPS (type 7) and PPS (type 8) NAL units
+// from an RFC 6184 single-NALU or STAP-A RTP payload.
+func extractRTPParamSets(payload []byte, sps, pps *[]byte) bool {
+	if len(payload) < 2 || payload[0]&0x80 != 0 {
+		return false
+	}
+
+	updated := false
+	save := func(nalu []byte) {
+		if len(nalu) < 2 || nalu[0]&0x80 != 0 || len(nalu) >= h264.PSMaxSize {
+			return
+		}
+		switch nalu[0] & 0x1F {
+		case h264.NALUTypeSPS:
+			if len(nalu) >= 4 {
+				*sps = append((*sps)[:0], nalu...)
+				updated = true
+			}
+		case h264.NALUTypePPS:
+			*pps = append((*pps)[:0], nalu...)
+			updated = true
+		}
+	}
+
+	switch payload[0] & 0x1F {
+	case h264.NALUTypeSPS, h264.NALUTypePPS:
+		save(payload)
+	case 24: // STAP-A
+		b := payload[1:]
+		for len(b) >= 2 {
+			n := int(binary.BigEndian.Uint16(b))
+			b = b[2:]
+			if n <= 0 || n > len(b) {
+				break
+			}
+			save(b[:n])
+			b = b[n:]
+		}
+	}
+	return updated
 }
 
 func (c *Client) srtpEndpoint() *srtp.Endpoint {
