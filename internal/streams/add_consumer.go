@@ -39,6 +39,10 @@ func (s *Stream) addConsumer(cons core.Consumer, consMedias []*core.Media, isNew
 	// producers can be added or removed while we are matching medias
 	prods := s.getProducers()
 
+	// Only cache discovered producer medias for top-level consumers (not
+	// internal recursive producer inputs that pass a non-empty skip list).
+	cacheable := len(skip) == 0
+
 	// Include the consumer's own source in the exclusions without modifying
 	// the caller's slice.
 	if info, ok := cons.(core.Info); ok {
@@ -47,6 +51,7 @@ func (s *Stream) addConsumer(cons core.Consumer, consMedias []*core.Media, isNew
 
 	var prodErrors = make([]error, len(prods))
 	var prodMedias []*core.Media
+	var matchedMedias []*core.Media
 	var prodStarts []*Producer
 
 	// Step 1. Get consumer medias
@@ -127,6 +132,13 @@ func (s *Stream) addConsumer(cons core.Consumer, consMedias []*core.Media, isNew
 				}
 
 				prodStarts = append(prodStarts, prod)
+				if cacheable {
+					matchedMedias = append(matchedMedias, &core.Media{
+						Kind:      prodMedia.Kind,
+						Direction: prodMedia.Direction,
+						Codecs:    []*core.Codec{prodCodec},
+					})
+				}
 
 				if !consMedia.MatchAll() {
 					break producers
@@ -137,6 +149,10 @@ func (s *Stream) addConsumer(cons core.Consumer, consMedias []*core.Media, isNew
 
 	if len(prodStarts) == 0 {
 		return formatError(consMedias, prodMedias, prodErrors)
+	}
+
+	if len(matchedMedias) > 0 {
+		s.cacheMedias(matchedMedias)
 	}
 
 	if isNew {

@@ -134,44 +134,68 @@ func getFingerprint(offer string) string {
 }
 
 func (c *Conn) GetAnswer() (answer string, err error) {
+	return c.getAnswer(nil)
+}
+
+// GetAnswerWithHints generates an SDP answer using pre-known outgoing media
+// codecs (keyed by SDP mid) before AddTrack binds the real stream senders.
+// This lets ICE and DTLS complete in parallel with slow camera startup.
+func (c *Conn) GetAnswerWithHints(hints map[string]*core.Codec) (answer string, err error) {
+	return c.getAnswer(hints)
+}
+
+func (c *Conn) getAnswer(hints map[string]*core.Codec) (answer string, err error) {
 	// we need to process remote offer after we create transeivers
 	desc := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: c.offer}
 	if err = c.pc.SetRemoteDescription(desc); err != nil {
 		return "", err
 	}
 
+	activeCodecs := make(map[string]*core.Codec)
+	c.sendersMu.Lock()
+	if hints != nil {
+		c.earlyHints = make(map[string]*core.Codec, len(hints))
+		for mid, codec := range hints {
+			c.earlyHints[mid] = codec
+			activeCodecs[mid] = codec
+		}
+	} else {
+		c.earlyHints = nil
+		for _, sender := range c.Senders {
+			activeCodecs[sender.Media.ID] = sender.Codec
+		}
+	}
+	c.sendersMu.Unlock()
+
 	// disable transceivers if we don't have track, make direction=inactive
-transeivers:
 	for _, tr := range c.pc.GetTransceivers() {
 		// transceiver without sender is already recvonly or inactive
 		if tr.Sender() == nil {
 			continue
 		}
 
-		for _, sender := range c.Senders {
-			if sender.Media.ID == tr.Mid() {
-				// Prefer the actual outgoing codec in the SDP answer.
-				// Pion may advertise multiple codecs (e.g. OPUS, PCMU, PCMA),
-				// while go2rtc sends only PCMA. Clients that select the first
-				// codec before receiving RTP (including go2rtc itself) may fail.
-				//
-				// Move the selected payload type to the front, preserving other codecs.
-				// Only apply to sendonly transceivers, since sendrecv may use
-				// different codecs for incoming and outgoing media.
-				if tr.Direction() == webrtc.RTPTransceiverDirectionSendonly {
-					codecs := tr.Sender().GetParameters().Codecs
-					i := slices.IndexFunc(codecs, func(codec webrtc.RTPCodecParameters) bool {
-						return codec.PayloadType == webrtc.PayloadType(sender.Codec.PayloadType)
-					})
-					if i > 0 {
-						codecs = slices.Concat(codecs[i:i+1], codecs[:i], codecs[i+1:])
-						if err = tr.SetCodecPreferences(codecs); err != nil {
-							return
-						}
+		if codec, ok := activeCodecs[tr.Mid()]; ok {
+			// Prefer the actual outgoing codec in the SDP answer.
+			// Pion may advertise multiple codecs (e.g. OPUS, PCMU, PCMA),
+			// while go2rtc sends only PCMA. Clients that select the first
+			// codec before receiving RTP (including go2rtc itself) may fail.
+			//
+			// Move the selected payload type to the front, preserving other codecs.
+			// Only apply to sendonly transceivers, since sendrecv may use
+			// different codecs for incoming and outgoing media.
+			if codec != nil && tr.Direction() == webrtc.RTPTransceiverDirectionSendonly {
+				codecs := tr.Sender().GetParameters().Codecs
+				i := slices.IndexFunc(codecs, func(p webrtc.RTPCodecParameters) bool {
+					return p.PayloadType == webrtc.PayloadType(codec.PayloadType)
+				})
+				if i > 0 {
+					codecs = slices.Concat(codecs[i:i+1], codecs[:i], codecs[i+1:])
+					if err = tr.SetCodecPreferences(codecs); err != nil {
+						return
 					}
 				}
-				continue transeivers
 			}
+			continue
 		}
 
 		switch tr.Direction() {
@@ -192,7 +216,11 @@ transeivers:
 
 	// start new senders after renegotiation, because connected state already passed
 	if c.pc.ConnectionState() == webrtc.PeerConnectionStateConnected {
-		for _, sender := range c.Senders {
+		c.sendersMu.Lock()
+		c.connected = true
+		senders := slices.Clone(c.Senders)
+		c.sendersMu.Unlock()
+		for _, sender := range senders {
 			sender.FlushAndStart()
 		}
 	}

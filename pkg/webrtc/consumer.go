@@ -24,17 +24,31 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 	// PCM codec or payload type on the same transceiver.
 	pcmOutput := pcm.BytesPerRTPTick(codec) != 0
 	replace := -1
+	var oldSender *core.Sender
+	var isEarly bool
+	c.sendersMu.Lock()
+	if c.earlyHints != nil {
+		isEarly = true
+		hint, ok := c.earlyHints[media.ID]
+		if !ok || (hint != nil && hint.Name != codec.Name) {
+			c.sendersMu.Unlock()
+			return errors.New("webrtc: codec mismatch with early answer")
+		}
+	}
 	for i, sender := range c.Senders {
 		if sender.Media == media && pcmOutput && pcm.BytesPerRTPTick(sender.Codec) != 0 {
 			replace = i
+			oldSender = sender
 			break
 		}
 		// Preserve the existing reuse path for other codecs.
 		if sender.Codec == codec {
+			c.sendersMu.Unlock()
 			sender.Bind(track)
 			return nil
 		}
 	}
+	c.sendersMu.Unlock()
 
 	switch c.Mode {
 	case core.ModePassiveConsumer: // video/audio for browser
@@ -111,12 +125,8 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 	if replace >= 0 {
 		// Detach the old source and drain its queue before attaching the new
 		// one. This prevents the two senders from interleaving RTP packets.
-		old := c.Senders[replace]
-		old.Close()
-		old.Wait()
-		c.Senders[replace] = sender
-	} else {
-		c.Senders = append(c.Senders, sender)
+		oldSender.Close()
+		oldSender.Wait()
 	}
 
 	// Attach the input and keep the local track linked to the current
@@ -124,12 +134,22 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 	sender.Bind(track)
 	localTrack.setSender(sender)
 
+	c.sendersMu.Lock()
+	if replace >= 0 {
+		c.Senders[replace] = sender
+	} else {
+		c.Senders = append(c.Senders, sender)
+	}
+	connected := c.connected || c.pc.ConnectionState() == webrtc.PeerConnectionStateConnected
+	c.sendersMu.Unlock()
+
 	// Initial passive senders start on connection; new senders added during
-	// renegotiation start in GetAnswer. Active producers and replacements
-	// on connected peers must start here because the connection callback
-	// may already have run.
-	if c.Mode == core.ModeActiveProducer || replace >= 0 && c.pc.ConnectionState() == webrtc.PeerConnectionStateConnected {
+	// renegotiation start in GetAnswer. Active producers, replacements, and
+	// early-answer senders whose ICE/DTLS already connected must start here.
+	if c.Mode == core.ModeActiveProducer || (replace >= 0 && connected) {
 		sender.Start()
+	} else if isEarly && connected {
+		sender.FlushAndStart()
 	}
 	return nil
 }
