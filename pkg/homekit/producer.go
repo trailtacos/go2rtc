@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -19,6 +20,7 @@ type Client struct {
 	core.Connection
 
 	hap  *hap.Client
+	acc  *hap.Accessory
 	srtp *srtp.Server
 
 	videoConfig camera.SupportedVideoStreamConfiguration
@@ -29,15 +31,32 @@ type Client struct {
 
 	stream *camera.Stream
 
+	mu      sync.Mutex
+	reused  bool
+	dialHAP func(string) (*hap.Client, error)
+
 	MaxWidth  int `json:"-"`
 	MaxHeight int `json:"-"`
 	Bitrate   int `json:"-"` // in bits/s
 }
 
 func Dial(rawURL string, server *srtp.Server) (*Client, error) {
-	conn, err := hap.Dial(rawURL)
-	if err != nil {
-		return nil, err
+	var conn *hap.Client
+	var cachedAcc *hap.Accessory
+	var err error
+	reused := false
+	if conn, cachedAcc = takePooledHAP(rawURL); conn != nil {
+		reused = true
+	} else {
+		conn, err = hap.Dial(rawURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var remoteAddr string
+	if conn.Conn != nil && conn.Conn.RemoteAddr() != nil {
+		remoteAddr = conn.Conn.RemoteAddr().String()
 	}
 
 	client := &Client{
@@ -45,12 +64,14 @@ func Dial(rawURL string, server *srtp.Server) (*Client, error) {
 			ID:         core.NewID(),
 			FormatName: "homekit",
 			Protocol:   "udp",
-			RemoteAddr: conn.Conn.RemoteAddr().String(),
+			RemoteAddr: remoteAddr,
 			Source:     rawURL,
 			Transport:  conn,
 		},
-		hap:  conn,
-		srtp: server,
+		hap:    conn,
+		acc:    cachedAcc,
+		srtp:   server,
+		reused: reused,
 	}
 
 	return client, nil
@@ -60,14 +81,52 @@ func (c *Client) Conn() net.Conn {
 	return c.hap.Conn
 }
 
+func (c *Client) redialFreshHAP() error {
+	c.mu.Lock()
+	old := c.hap
+	c.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	c.reused = false
+	dialFn := c.dialHAP
+	if dialFn == nil {
+		dialFn = hap.Dial
+	}
+	fresh, err := dialFn(c.Source)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.hap = fresh
+	c.Transport = fresh
+	if fresh.Conn != nil && fresh.Conn.RemoteAddr() != nil {
+		c.RemoteAddr = fresh.Conn.RemoteAddr().String()
+	}
+	c.mu.Unlock()
+	return nil
+}
+
 func (c *Client) GetMedias() []*core.Media {
 	if c.Medias != nil {
 		return c.Medias
 	}
 
-	acc, err := c.hap.GetFirstAccessory()
-	if err != nil {
-		return nil
+	acc := c.acc
+	if acc == nil {
+		var err error
+		acc, err = c.hap.GetFirstAccessory()
+		if err != nil && c.reused {
+			// Pooled idle HAP socket went stale; transparently re-dial once.
+			if c.redialFreshHAP() != nil {
+				return nil
+			}
+			acc, err = c.hap.GetFirstAccessory()
+		}
+		if err != nil {
+			return nil
+		}
+		c.acc = acc
 	}
 
 	// Some cameras (ex. Logitech Circle 2) expose several RTP stream
@@ -146,9 +205,17 @@ func (c *Client) Start() error {
 
 	var err error
 	c.stream, err = camera.NewStream(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
+	if err != nil && c.reused {
+		// Pooled HAP socket went stale; transparently re-dial once.
+		if redialErr := c.redialFreshHAP(); redialErr == nil {
+			c.acc = nil
+			c.stream, err = camera.NewStream(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
+		}
+	}
 	if err != nil {
 		return err
 	}
+	c.reused = false
 
 	c.srtp.AddSession(c.videoSession)
 	c.srtp.AddSession(c.audioSession)
@@ -186,11 +253,36 @@ func (c *Client) Start() error {
 }
 
 func (c *Client) Stop() error {
+	c.mu.Lock()
+	stream := c.stream
+	c.stream = nil
+	hapClient := c.hap
+	acc := c.acc
+	c.mu.Unlock()
+
+	poolConn := false
+	if stream != nil {
+		if hapClient != nil && hapClient.Conn != nil {
+			_ = hapClient.Conn.SetDeadline(time.Now().Add(time.Second))
+		}
+		if err := stream.Close(); err == nil && hapClient != nil && hapClient.Conn != nil {
+			poolConn = true
+		}
+	}
+
 	if c.videoSession != nil && c.videoSession.Remote != nil {
 		c.srtp.DelSession(c.videoSession)
 	}
 	if c.audioSession != nil && c.audioSession.Remote != nil {
 		c.srtp.DelSession(c.audioSession)
+	}
+
+	if poolConn {
+		c.mu.Lock()
+		c.hap = nil
+		c.Transport = nil
+		c.mu.Unlock()
+		putPooledHAP(c.Source, hapClient, acc)
 	}
 
 	return c.Connection.Stop()
@@ -210,9 +302,15 @@ func (c *Client) startMJPEG() error {
 
 	for {
 		b, err := c.hap.GetImage(1920, 1080)
+		if err != nil && c.reused {
+			if c.redialFreshHAP() == nil {
+				b, err = c.hap.GetImage(1920, 1080)
+			}
+		}
 		if err != nil {
 			return err
 		}
+		c.reused = false
 
 		c.Recv += len(b)
 
