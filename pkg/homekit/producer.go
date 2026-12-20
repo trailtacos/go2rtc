@@ -3,8 +3,10 @@ package homekit
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
+	"syscall"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -153,7 +155,7 @@ func (c *Client) Start() error {
 
 	var err error
 	c.stream, err = camera.NewStreamWithAccessory(c.hap, c.acc, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
-	if err != nil {
+	if err != nil && !isTransportError(err) {
 		// Refresh /accessories once in case the cached slot became busy
 		// between GetMedias() and Start().
 		if freshAcc, accErr := c.hap.GetFirstAccessory(); accErr == nil {
@@ -209,6 +211,19 @@ func (c *Client) Stop() error {
 	}
 
 	return c.Connection.Stop()
+}
+
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func (c *Client) trackByKind(kind string) *core.Receiver {
