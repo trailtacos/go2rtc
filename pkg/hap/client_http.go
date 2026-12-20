@@ -21,6 +21,9 @@ const (
 )
 
 func (c *Client) Do(req *http.Request) (*http.Response, error) {
+	c.reqMu.Lock()
+	defer c.reqMu.Unlock()
+
 	// Buffer the full HTTP request so encrypted HAP connections emit a single
 	// ChaCha20-Poly1305 frame and single TCP flush instead of one per header line.
 	var buf bytes.Buffer
@@ -36,7 +39,20 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	if c.reader == nil {
 		c.reader = bufio.NewReader(c.Conn)
 	}
-	return http.ReadResponse(c.reader, req)
+	res, err := http.ReadResponse(c.reader, req)
+	if err != nil {
+		return nil, err
+	}
+	// Drain the full response body while holding reqMu so concurrent callers
+	// never race on c.reader or leave unread bytes on a pooled HAP socket.
+	body, err := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	res.Body = io.NopCloser(bytes.NewReader(body))
+	res.ContentLength = int64(len(body))
+	return res, nil
 }
 
 func (c *Client) Request(method, path, contentType string, body io.Reader) (*http.Response, error) {

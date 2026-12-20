@@ -1,10 +1,12 @@
 package hap
 
 import (
+	"bufio"
 	"bytes"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -64,5 +66,52 @@ func TestClientDoCoalescesRequestIntoSingleWrite(t *testing.T) {
 	}
 	if got := counted.writes.Load(); got != 1 {
 		t.Fatalf("Conn.Write calls = %d, want 1", got)
+	}
+}
+
+func TestClientDoSerializesConcurrentRequests(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
+
+	client := &Client{
+		DeviceAddress: "10.0.100.112:38677",
+		Conn:          c,
+	}
+
+	go func() {
+		r := bufio.NewReader(s)
+		for range 2 {
+			req, err := http.ReadRequest(r)
+			if err != nil {
+				return
+			}
+			body := req.URL.Path
+			_, _ = s.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: " + string(rune('0'+len(body))) + "\r\n\r\n" + body))
+		}
+	}()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, path := range []string{"/a", "/b"} {
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			res, err := client.Get(p)
+			if err != nil {
+				errs <- err
+				return
+			}
+			var got bytes.Buffer
+			_, _ = got.ReadFrom(res.Body)
+			if got.String() != p {
+				errs <- http.ErrBodyNotAllowed
+			}
+		}(path)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Client.Do error: %v", err)
 	}
 }
