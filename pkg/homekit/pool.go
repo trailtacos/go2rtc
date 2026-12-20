@@ -7,12 +7,9 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/hap"
 )
 
-const hapPoolMaxIdle = 15 * time.Minute
-
 type pooledHAP struct {
-	client   *hap.Client
-	acc      *hap.Accessory
-	lastUsed time.Time
+	client *hap.Client
+	acc    *hap.Accessory
 }
 
 var (
@@ -21,8 +18,9 @@ var (
 )
 
 // takePooledHAP pops an idle, verified HAP client (and its cached accessory
-// tree, if available) for key when within hapPoolMaxIdle. Expired clients are
-// closed and discarded.
+// tree, if available) for key. Sockets closed by the peer while idle are
+// discarded via connAlive() (non-blocking MSG_PEEK) so healthy keepalive
+// connections survive arbitrarily long idle periods without forced cold redials.
 func takePooledHAP(key string) (*hap.Client, *hap.Accessory) {
 	if key == "" {
 		return nil, nil
@@ -37,7 +35,7 @@ func takePooledHAP(key string) (*hap.Client, *hap.Accessory) {
 	if !ok || entry.client == nil {
 		return nil, nil
 	}
-	if time.Since(entry.lastUsed) > hapPoolMaxIdle || !connAlive(entry.client.Conn) {
+	if !connAlive(entry.client.Conn) {
 		_ = entry.client.Close()
 		return nil, nil
 	}
@@ -58,7 +56,7 @@ func putPooledHAP(key string, client *hap.Client, acc *hap.Accessory) {
 
 	hapPoolMu.Lock()
 	prev, ok := hapPool[key]
-	hapPool[key] = pooledHAP{client: client, acc: acc, lastUsed: time.Now()}
+	hapPool[key] = pooledHAP{client: client, acc: acc}
 	hapPoolMu.Unlock()
 
 	if ok && prev.client != nil && prev.client != client {
