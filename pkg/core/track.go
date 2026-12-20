@@ -19,6 +19,13 @@ type Receiver struct {
 
 	Bytes   int `json:"bytes,omitempty"`
 	Packets int `json:"packets,omitempty"`
+
+	gop          []*Packet
+	gopBytes     int
+	gopMaxPkts   int
+	gopMaxBytes  int
+	gopTruncated bool
+	gopIsKey     func(*Packet) bool
 }
 
 func NewReceiver(media *Media, codec *Codec) *Receiver {
@@ -30,6 +37,9 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 		r.mu.Lock()
 		r.Bytes += len(packet.Payload)
 		r.Packets++
+		if r.gopIsKey != nil {
+			r.cacheGOP(packet)
+		}
 		childs := r.childs
 		r.mu.Unlock()
 
@@ -38,6 +48,52 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 		}
 	}
 	return r
+}
+
+// EnableGOPCache retains the current GOP (starting at the latest keyframe) and
+// replays it synchronously to each newly attached child before live packets
+// flow. Calls after the first are no-ops so existing cached frames are kept.
+func (r *Receiver) EnableGOPCache(maxPackets, maxBytes int, isKeyframe func(*Packet) bool) {
+	if maxPackets <= 0 || maxBytes <= 0 || isKeyframe == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.gopIsKey == nil {
+		r.gopMaxPkts = maxPackets
+		r.gopMaxBytes = maxBytes
+		r.gopIsKey = isKeyframe
+		r.onChild = r.replayGOP
+	}
+	r.mu.Unlock()
+}
+
+func (r *Receiver) cacheGOP(packet *Packet) {
+	if r.gopIsKey(packet) {
+		r.gop = append(r.gop[:0], packet)
+		r.gopBytes = len(packet.Payload)
+		r.gopTruncated = false
+		return
+	}
+	if r.gopTruncated || len(r.gop) == 0 {
+		return
+	}
+	if len(r.gop) >= r.gopMaxPkts || r.gopBytes+len(packet.Payload) > r.gopMaxBytes {
+		r.gop = r.gop[:0]
+		r.gopBytes = 0
+		r.gopTruncated = true
+		return
+	}
+	r.gop = append(r.gop, packet)
+	r.gopBytes += len(packet.Payload)
+}
+
+func (r *Receiver) replayGOP(child *Node) {
+	if r.gopTruncated || len(r.gop) == 0 || child == nil || child.Input == nil {
+		return
+	}
+	for _, pkt := range r.gop {
+		child.Input(pkt)
+	}
 }
 
 // Deprecated: should be removed

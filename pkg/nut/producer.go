@@ -8,6 +8,8 @@ import (
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/h264"
+	"github.com/AlexxIT/go2rtc/pkg/h265"
 	"github.com/pion/rtp"
 )
 
@@ -95,6 +97,20 @@ func (c *Producer) GetTrack(media *core.Media, codec *core.Codec) (*core.Receive
 		receiver, err := c.Connection.GetTrack(media, codec)
 		if err != nil {
 			return nil, err
+		}
+
+		// Cache the current H.264/H.265 GOP so late-joining consumers
+		// (e.g. second viewers or talk-mode switches) decode immediately
+		// without waiting up to a full keyframe interval.
+		switch codec.Name {
+		case core.CodecH264:
+			receiver.EnableGOPCache(60, 1024*1024, func(p *core.Packet) bool {
+				return h264.IsKeyframe(p.Payload)
+			})
+		case core.CodecH265:
+			receiver.EnableGOPCache(60, 1024*1024, func(p *core.Packet) bool {
+				return h265.IsKeyframe(p.Payload)
+			})
 		}
 
 		// Publish the receiver to the frame loop without taking its mutex

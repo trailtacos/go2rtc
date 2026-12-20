@@ -45,6 +45,8 @@ type Client struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	mu       sync.Mutex
+	reused   bool
+	dialHAP  func(string) (*hap.Client, error)
 
 	MaxWidth  int `json:"-"`
 	MaxHeight int `json:"-"`
@@ -52,9 +54,21 @@ type Client struct {
 }
 
 func Dial(rawURL string, server *srtp.Server) (*Client, error) {
-	conn, err := hap.Dial(rawURL)
-	if err != nil {
-		return nil, err
+	var conn *hap.Client
+	var err error
+	reused := false
+	if conn = takePooledHAP(rawURL); conn != nil {
+		reused = true
+	} else {
+		conn, err = hap.Dial(rawURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var remoteAddr string
+	if conn.Conn != nil && conn.Conn.RemoteAddr() != nil {
+		remoteAddr = conn.Conn.RemoteAddr().String()
 	}
 
 	client := &Client{
@@ -62,13 +76,14 @@ func Dial(rawURL string, server *srtp.Server) (*Client, error) {
 			ID:         core.NewID(),
 			FormatName: "homekit",
 			Protocol:   "udp",
-			RemoteAddr: conn.Conn.RemoteAddr().String(),
+			RemoteAddr: remoteAddr,
 			Source:     rawURL,
 			Transport:  conn,
 		},
 		hap:    conn,
 		srtp:   server,
 		stopCh: make(chan struct{}),
+		reused: reused,
 	}
 
 	return client, nil
@@ -87,6 +102,26 @@ func (c *Client) GetMedias() []*core.Media {
 	if acc == nil {
 		var err error
 		acc, err = c.hap.GetFirstAccessory()
+		if err != nil && c.reused {
+			// Pooled idle HAP socket went stale; transparently re-dial once.
+			_ = c.hap.Close()
+			c.reused = false
+			dialFn := c.dialHAP
+			if dialFn == nil {
+				dialFn = hap.Dial
+			}
+			var fresh *hap.Client
+			fresh, err = dialFn(c.Source)
+			if err != nil {
+				return nil
+			}
+			c.hap = fresh
+			c.Transport = fresh
+			if fresh.Conn != nil && fresh.Conn.RemoteAddr() != nil {
+				c.RemoteAddr = fresh.Conn.RemoteAddr().String()
+			}
+			acc, err = c.hap.GetFirstAccessory()
+		}
 		if err != nil {
 			return nil
 		}
@@ -350,13 +385,17 @@ func (c *Client) Stop() error {
 	c.stream = nil
 	vSess := c.videoSession
 	aSess := c.audioSession
+	hapClient := c.hap
 	c.mu.Unlock()
 
+	poolConn := false
 	if stream != nil {
-		if c.hap != nil && c.hap.Conn != nil {
-			_ = c.hap.Conn.SetDeadline(time.Now().Add(time.Second))
+		if hapClient != nil && hapClient.Conn != nil {
+			_ = hapClient.Conn.SetDeadline(time.Now().Add(time.Second))
 		}
-		_ = stream.Close()
+		if err := stream.Close(); err == nil && hapClient != nil && hapClient.Conn != nil {
+			poolConn = true
+		}
 	}
 
 	if vSess != nil && vSess.Remote != nil {
@@ -364,6 +403,14 @@ func (c *Client) Stop() error {
 	}
 	if aSess != nil && aSess.Remote != nil {
 		c.srtp.DelSession(aSess)
+	}
+
+	if poolConn {
+		c.mu.Lock()
+		c.hap = nil
+		c.Transport = nil
+		c.mu.Unlock()
+		putPooledHAP(c.Source, hapClient)
 	}
 
 	return c.Connection.Stop()
