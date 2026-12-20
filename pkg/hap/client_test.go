@@ -2,9 +2,11 @@ package hap
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"testing"
 )
 
@@ -12,6 +14,7 @@ import (
 type packetConn struct {
 	net.Conn
 	packets []string
+	written bytes.Buffer
 }
 
 func (c *packetConn) Read(b []byte) (int, error) {
@@ -32,7 +35,7 @@ func (c *packetConn) Read(b []byte) (int, error) {
 }
 
 func (c *packetConn) Write(b []byte) (int, error) {
-	return len(b), nil
+	return c.written.Write(b)
 }
 
 func TestGetAccessoriesChunked(t *testing.T) {
@@ -60,4 +63,81 @@ func TestGetAccessoriesChunked(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPutCharacterWithResponse(t *testing.T) {
+	t.Run("inline write-response", func(t *testing.T) {
+		body := `{"characteristics":[{"aid":1,"iid":42,"status":0,"value":"resp-b64"}]}`
+		conn := &packetConn{packets: []string{
+			fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/hap+json\r\nContent-Length: %d\r\n\r\n%s", len(body), body),
+		}}
+		c := &Client{DeviceAddress: "127.0.0.1:1", Conn: conn, reader: bufio.NewReader(conn)}
+		char := &Character{IID: 42, Value: "req-b64", Perms: []string{"pr", "pw", "wr"}}
+
+		got, err := c.PutCharacterWithResponse(char)
+		if err != nil {
+			t.Fatalf("PutCharacterWithResponse: %v", err)
+		}
+		if !got {
+			t.Fatal("expected got=true from write-response")
+		}
+		if char.Value != "resp-b64" {
+			t.Fatalf("char.Value = %v, want resp-b64", char.Value)
+		}
+		if !strings.Contains(conn.written.String(), `"r":true`) {
+			t.Fatalf("expected request body to include \"r\":true, got: %s", conn.written.String())
+		}
+	})
+
+	t.Run("204 fallback when no body", func(t *testing.T) {
+		conn := &packetConn{packets: []string{
+			"HTTP/1.1 204 No Content\r\n\r\n",
+		}}
+		c := &Client{DeviceAddress: "127.0.0.1:1", Conn: conn, reader: bufio.NewReader(conn)}
+		char := &Character{IID: 42, Value: "req-b64", Perms: []string{"pr", "pw", "wr"}}
+
+		got, err := c.PutCharacterWithResponse(char)
+		if err != nil {
+			t.Fatalf("PutCharacterWithResponse: %v", err)
+		}
+		if got {
+			t.Fatal("expected got=false on 204 No Content")
+		}
+		if char.Value != "req-b64" {
+			t.Fatalf("char.Value = %v, want unchanged req-b64", char.Value)
+		}
+	})
+
+	t.Run("non-zero status error", func(t *testing.T) {
+		body := `{"characteristics":[{"aid":1,"iid":42,"status":-70402}]}`
+		conn := &packetConn{packets: []string{
+			fmt.Sprintf("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/hap+json\r\nContent-Length: %d\r\n\r\n%s", len(body), body),
+		}}
+		c := &Client{DeviceAddress: "127.0.0.1:1", Conn: conn, reader: bufio.NewReader(conn)}
+		char := &Character{IID: 42, Value: "req-b64", Perms: []string{"pr", "pw", "wr"}}
+
+		got, err := c.PutCharacterWithResponse(char)
+		if err == nil || got {
+			t.Fatalf("got=(%v, %v), want (false, error)", got, err)
+		}
+	})
+
+	t.Run("without wr permission skips r flag", func(t *testing.T) {
+		conn := &packetConn{packets: []string{
+			"HTTP/1.1 204 No Content\r\n\r\n",
+		}}
+		c := &Client{DeviceAddress: "127.0.0.1:1", Conn: conn, reader: bufio.NewReader(conn)}
+		char := &Character{IID: 42, Value: "req-b64", Perms: []string{"pr", "pw"}}
+
+		got, err := c.PutCharacterWithResponse(char)
+		if err != nil {
+			t.Fatalf("PutCharacterWithResponse: %v", err)
+		}
+		if got {
+			t.Fatal("expected got=false without wr perm")
+		}
+		if strings.Contains(conn.written.String(), `"r":true`) {
+			t.Fatalf("did not expect \"r\":true when wr not in perms: %s", conn.written.String())
+		}
+	})
 }
