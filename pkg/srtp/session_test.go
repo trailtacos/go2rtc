@@ -114,3 +114,87 @@ func TestWriteRTPSendsImmediateRFC3550SenderReport(t *testing.T) {
 		t.Fatalf("unexpected RTP packet: TS=%d PT=%d", gotRTP.Timestamp, gotRTP.PayloadType)
 	}
 }
+
+func TestWriteRTPMonotonicSeqAndResetSenderReport(t *testing.T) {
+	conn := &stubPacketConn{}
+	key := []byte("0123456789abcdef")
+	salt := []byte("0123456789abcd")
+
+	sess := &Session{
+		Local: &Endpoint{
+			Addr: "127.0.0.1", Port: 5000,
+			MasterKey: key, MasterSalt: salt, SSRC: 0x11223344,
+		},
+		Remote: &Endpoint{
+			Addr: "127.0.0.1", Port: 5001,
+			MasterKey: key, MasterSalt: salt, SSRC: 0x55667788,
+		},
+		conn:         conn,
+		PayloadType:  110,
+		RTCPInterval: time.Minute,
+	}
+	if err := sess.init(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Talk #1 (seq 14350, 14351) followed by ResetSenderReport and
+	// Talk #2 from a fresh WebRTC PeerConnection with backwards seq (5000, 5001).
+	for _, seq := range []uint16{14350, 14351} {
+		if _, err := sess.WriteRTP(&rtp.Packet{
+			Header:  rtp.Header{SequenceNumber: seq, Timestamp: 320},
+			Payload: []byte{0xF8, 0x01},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sess.ResetSenderReport()
+	for _, seq := range []uint16{5000, 5001} {
+		if _, err := sess.WriteRTP(&rtp.Packet{
+			Header:  rtp.Header{SequenceNumber: seq, Timestamp: 64000},
+			Payload: []byte{0xF8, 0x02},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Expect: SR#1, RTP#1, RTP#2, SR#2, RTP#3, RTP#4 = 6 packets.
+	if len(conn.packets) != 6 {
+		t.Fatalf("wrote %d packets, want 6 (2 SRs + 4 RTPs)", len(conn.packets))
+	}
+
+	decCtx, err := srtp.CreateContext(key, salt, srtp.ProtectionProfileAes128CmHmacSha1_80)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotSeqs []uint16
+	var gotSRs int
+	for _, raw := range conn.packets {
+		if len(raw) >= 2 && raw[1] == 200 {
+			if _, err := decCtx.DecryptRTCP(nil, raw, nil); err != nil {
+				t.Fatalf("DecryptRTCP failed: %v", err)
+			}
+			gotSRs++
+			continue
+		}
+		plain, err := decCtx.DecryptRTP(nil, raw, nil)
+		if err != nil {
+			t.Fatalf("DecryptRTP failed: %v", err)
+		}
+		var pkt rtp.Packet
+		if err := pkt.Unmarshal(plain); err != nil {
+			t.Fatal(err)
+		}
+		gotSeqs = append(gotSeqs, pkt.SequenceNumber)
+	}
+
+	if gotSRs != 2 {
+		t.Fatalf("RTCP SR count = %d, want 2", gotSRs)
+	}
+	wantSeqs := []uint16{1, 2, 3, 4}
+	for i := range wantSeqs {
+		if gotSeqs[i] != wantSeqs[i] {
+			t.Fatalf("outgoing SRTP seqs = %v, want %v", gotSeqs, wantSeqs)
+		}
+	}
+}
