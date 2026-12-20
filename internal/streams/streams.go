@@ -129,6 +129,21 @@ func localLoopbackAlias(name string, sources []string) *Stream {
 	return Get(targetName)
 }
 
+// resolveLoopbackAliases aliases streams loaded from config YAML whose sources
+// are pass-through loopback wrappers around another local stream. Called once
+// the RTSP redirect is registered so the server's real port is known.
+func resolveLoopbackAliases() {
+	for name, stream := range snapshot() {
+		if target := localLoopbackAlias(name, stream.Sources()); target != nil && target != stream {
+			streamsMu.Lock()
+			if streams[name] == stream {
+				streams[name] = target
+			}
+			streamsMu.Unlock()
+		}
+	}
+}
+
 func Patch(name string, source string) (*Stream, error) {
 	stream, update, err := patchStream(name, source)
 	if update {

@@ -76,6 +76,9 @@ var redirects = map[string]Redirect{}
 
 func RedirectFunc(scheme string, redirect Redirect) {
 	redirects[scheme] = redirect
+	if scheme == "rtsp" {
+		resolveLoopbackAliases()
+	}
 }
 
 func Location(url string) (string, error) {
