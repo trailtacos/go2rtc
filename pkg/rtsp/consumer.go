@@ -182,10 +182,12 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 			return
 		}
 
+		marker := packet.Marker || !video
+
 		clone := rtp.Packet{
 			Header: rtp.Header{
 				Version:        2,
-				Marker:         packet.Marker,
+				Marker:         marker,
 				PayloadType:    payloadType,
 				SequenceNumber: packet.SequenceNumber,
 				Timestamp:      packet.Timestamp,
@@ -197,10 +199,6 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 		// Packetizers may leave SSRC unset. Keep a stable SSRC for this track.
 		if clone.SSRC == 0 {
 			clone.SSRC = ssrc
-		}
-
-		if !video {
-			packet.Marker = true // better to have marker on all audio packets
 		}
 
 		if len(packet.Payload) > maxInterleavedSize-rtpHdr {
@@ -234,7 +232,7 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 
 		n += 4 + size
 
-		if !packet.Marker || !c.playOK.Load() {
+		if !marker || !c.playOK.Load() {
 			// collect continious video packets to buffer
 			// or wait OK for PLAY command for backchannel
 			//log.Printf("[rtsp] collecting buffer ok=%t", c.playOK)

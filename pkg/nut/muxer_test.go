@@ -401,3 +401,34 @@ func runMuxerFFmpeg(t *testing.T, input []byte, args string) []byte {
 
 	return b
 }
+
+type countWriter struct {
+	bytes.Buffer
+	writes int
+}
+
+func (w *countWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return w.Buffer.Write(p)
+}
+
+func TestNewMuxerCoalescesHeadersIntoSingleWrite(t *testing.T) {
+	w := &countWriter{}
+	streams := []Stream{
+		{Class: classVideo, Tag: "H264", TimeBase: TimeBase{1, 90000}, Width: 768, Height: 1024, Extra: []byte{0, 0, 0, 1, 0x67, 0x42}},
+		{Class: classAudio, Tag: "Opus", TimeBase: TimeBase{1, 48000}, SampleRate: 48000, Channels: 2},
+	}
+	if _, err := NewMuxer(w, streams); err != nil {
+		t.Fatal(err)
+	}
+	if w.writes != 1 {
+		t.Fatalf("NewMuxer writes = %d, want 1", w.writes)
+	}
+	d, err := NewDemuxer(bytes.NewReader(w.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Streams) != 2 || d.Streams[0].Tag != "H264" || d.Streams[1].Tag != "Opus" {
+		t.Fatalf("unexpected demuxed streams: %+v", d.Streams)
+	}
+}

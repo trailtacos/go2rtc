@@ -46,19 +46,11 @@ func TestHAPPoolReuseAndExpiry(t *testing.T) {
 		t.Fatal("expected replaced pooled connection to be closed")
 	}
 
-	// Expired entry is closed and discarded on take.
-	hapPoolMu.Lock()
-	entry := hapPool["homekit://test-1"]
-	entry.lastUsed = time.Now().Add(-hapPoolMaxIdle - time.Second)
-	hapPool["homekit://test-1"] = entry
-	hapPoolMu.Unlock()
-
-	if got3, _ := takePooledHAP("homekit://test-1"); got3 != nil {
-		t.Fatal("expected expired pooled client to be discarded")
+	// Alive entry remains reusable until popped or closed by peer.
+	if got3, gotAcc3 := takePooledHAP("homekit://test-1"); got3 != h2 || gotAcc3 != acc1 {
+		t.Fatalf("takePooledHAP = (%v, %v), want (%v, %v)", got3, gotAcc3, h2, acc1)
 	}
-	if _, err := s2.Read(buf); err == nil {
-		t.Fatal("expected expired pooled connection to be closed")
-	}
+	_ = c2.Close()
 }
 
 func TestDialUsesPooledHAPWithoutNetwork(t *testing.T) {

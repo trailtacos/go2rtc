@@ -265,3 +265,28 @@ func TestReadRTPSingleParseAndPadding(t *testing.T) {
 		t.Fatalf("packet 1 mismatch: %+v", got[1])
 	}
 }
+
+func TestServerGetSessionLockFreeLifecycle(t *testing.T) {
+	srv := NewServer("127.0.0.1:0")
+	if got := srv.GetSession(0x12345678); got != nil {
+		t.Fatalf("expected nil session before add, got %v", got)
+	}
+
+	s1 := &Session{Remote: &Endpoint{SSRC: 0x11111111}}
+	s2 := &Session{Remote: &Endpoint{SSRC: 0x22222222}}
+	m := map[uint32]*Session{s1.Remote.SSRC: s1, s2.Remote.SSRC: s2}
+	srv.sessions.Store(&m)
+
+	if srv.GetSession(0x11111111) != s1 || srv.GetSession(0x22222222) != s2 {
+		t.Fatal("lock-free GetSession returned wrong session")
+	}
+
+	srv.DelSession(s1)
+	if srv.GetSession(0x11111111) != nil || srv.GetSession(0x22222222) != s2 {
+		t.Fatal("DelSession did not remove only s1")
+	}
+	srv.DelSession(s2)
+	if srv.GetSession(0x22222222) != nil {
+		t.Fatal("DelSession did not remove s2")
+	}
+}

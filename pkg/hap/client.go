@@ -119,6 +119,7 @@ func (c *Client) Dial() (err error) {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
+	setTCPQuickAck(c.Conn)
 
 	c.reader = bufio.NewReader(c.Conn)
 
@@ -236,7 +237,7 @@ func (c *Client) Dial() (err error) {
 		return newResponseError(cipherM3, plainM4)
 	}
 
-	rw := bufio.NewReadWriter(c.reader, bufio.NewWriter(c.Conn))
+	rw := bufio.NewReadWriter(c.reader, bufio.NewWriterSize(c.Conn, 16*1024))
 
 	// like tls.Client wrapper over net.Conn
 	if c.Conn, err = NewConn(c.Conn, rw, sessionShared, true); err != nil {

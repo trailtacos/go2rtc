@@ -286,3 +286,32 @@ func TestBackchannelAACFormat(t *testing.T) {
 		t.Fatal("incompatible AAC profile accepted")
 	}
 }
+
+func TestPacketWriterAudioSetsCloneMarkerWithoutMutatingInput(t *testing.T) {
+	conn := &interleavedBufferConn{}
+	c := &Conn{conn: conn}
+	c.state.Store(StatePlay)
+	c.playOK.Store(true)
+	handler := c.packetWriter(&core.Codec{Name: core.CodecOpus, ClockRate: 48000, PayloadType: 111}, 2, 97)
+
+	input := &rtp.Packet{
+		Header:  rtp.Header{Version: 2, Marker: false, SequenceNumber: 7, Timestamp: 960, SSRC: 0xAABBCCDD},
+		Payload: []byte{0xF8, 0x01, 0x02},
+	}
+	handler(input)
+
+	if input.Marker {
+		t.Fatal("packetWriter mutated shared input packet.Marker")
+	}
+	b := conn.buf.Bytes()
+	if len(b) != intHdr+rtpHdr+len(input.Payload) {
+		t.Fatalf("wrote %d bytes, want %d", len(b), intHdr+rtpHdr+len(input.Payload))
+	}
+	var got rtp.Packet
+	if err := got.Unmarshal(b[intHdr:]); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Marker {
+		t.Fatal("outgoing RTSP audio RTP packet missing Marker=true")
+	}
+}

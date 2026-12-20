@@ -5,6 +5,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pion/rtcp"
 )
@@ -12,15 +13,15 @@ import (
 type Server struct {
 	address  string
 	conn     net.PacketConn
-	sessions map[uint32]*Session
+	sessions atomic.Pointer[map[uint32]*Session]
 	mu       sync.Mutex
 }
 
 func NewServer(address string) *Server {
-	return &Server{
-		address:  address,
-		sessions: map[uint32]*Session{},
-	}
+	s := &Server{address: address}
+	empty := map[uint32]*Session{}
+	s.sessions.Store(&empty)
+	return s
 }
 
 func (s *Server) Port() int {
@@ -41,7 +42,12 @@ func (s *Server) AddSession(session *Session) {
 		return
 	}
 
-	if len(s.sessions) == 0 {
+	var cur map[uint32]*Session
+	if p := s.sessions.Load(); p != nil {
+		cur = *p
+	}
+
+	if len(cur) == 0 {
 		var err error
 		if s.conn, err = net.ListenPacket("udp", s.address); err != nil {
 			return
@@ -56,7 +62,12 @@ func (s *Server) AddSession(session *Session) {
 
 	session.conn = s.conn
 
-	s.sessions[session.Remote.SSRC] = session
+	next := make(map[uint32]*Session, len(cur)+1)
+	for k, v := range cur {
+		next[k] = v
+	}
+	next[session.Remote.SSRC] = session
+	s.sessions.Store(&next)
 
 	// Send an initial RTCP Receiver Report to the remote RTP port.
 	// Signals controller readiness and opens stateful firewall return paths across VLANs.
@@ -73,10 +84,20 @@ func (s *Server) DelSession(session *Session) {
 
 	s.mu.Lock()
 
-	delete(s.sessions, session.Remote.SSRC)
+	var cur map[uint32]*Session
+	if p := s.sessions.Load(); p != nil {
+		cur = *p
+	}
+	next := make(map[uint32]*Session, len(cur))
+	for k, v := range cur {
+		if k != session.Remote.SSRC {
+			next[k] = v
+		}
+	}
+	s.sessions.Store(&next)
 
 	// check s.conn for https://github.com/AlexxIT/go2rtc/issues/734
-	if len(s.sessions) == 0 && s.conn != nil {
+	if len(next) == 0 && s.conn != nil {
 		_ = s.conn.Close()
 		s.conn = nil
 	}
@@ -84,11 +105,11 @@ func (s *Server) DelSession(session *Session) {
 	s.mu.Unlock()
 }
 
-func (s *Server) GetSession(ssrc uint32) (session *Session) {
-	s.mu.Lock()
-	session = s.sessions[ssrc]
-	s.mu.Unlock()
-	return
+func (s *Server) GetSession(ssrc uint32) *Session {
+	if p := s.sessions.Load(); p != nil {
+		return (*p)[ssrc]
+	}
+	return nil
 }
 
 func (s *Server) handle(conn net.PacketConn) error {

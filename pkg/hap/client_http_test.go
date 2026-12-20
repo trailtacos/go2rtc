@@ -3,6 +3,7 @@ package hap
 import (
 	"bufio"
 	"bytes"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -115,3 +116,36 @@ func TestClientDoSerializesConcurrentRequests(t *testing.T) {
 		t.Fatalf("concurrent Client.Do error: %v", err)
 	}
 }
+
+func TestWriteEventCoalescesSingleWrite(t *testing.T) {
+	var writes int
+	var got bytes.Buffer
+	w := writerFunc(func(p []byte) (int, error) {
+		writes++
+		return got.Write(p)
+	})
+
+	body := `{"characteristics":[{"aid":1,"iid":10,"value":true}]}`
+	res := &http.Response{
+		StatusCode:    http.StatusOK,
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        http.Header{"Content-Type": []string{MimeJSON}},
+		ContentLength: int64(len(body)),
+		Body:          io.NopCloser(strings.NewReader(body)),
+	}
+	if err := WriteEvent(w, res); err != nil {
+		t.Fatalf("WriteEvent: %v", err)
+	}
+	if writes != 1 {
+		t.Fatalf("WriteEvent writes = %d, want 1", writes)
+	}
+	out := got.String()
+	if !strings.HasPrefix(out, "EVENT/1.0 200 OK\r\n") || !strings.HasSuffix(out, body) {
+		t.Fatalf("unexpected event wire format: %q", out)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
