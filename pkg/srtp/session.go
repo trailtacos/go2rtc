@@ -2,6 +2,7 @@ package srtp
 
 import (
 	"net"
+	"sync"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -23,8 +24,11 @@ type Session struct {
 	PayloadType  uint8
 	RTCPInterval time.Duration
 
-	senderRTCP rtcp.SenderReport
-	senderTime time.Time
+	writeMu     sync.Mutex
+	writePlain  []byte
+	writeCipher []byte
+	senderRTCP  rtcp.SenderReport
+	senderTime  time.Time
 }
 
 type Endpoint struct {
@@ -69,6 +73,9 @@ func (s *Session) init() error {
 }
 
 func (s *Session) WriteRTP(packet *rtp.Packet) (int, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	if s.Local.srtp == nil {
 		return 0, nil // before init call
 	}
@@ -91,20 +98,26 @@ func (s *Session) WriteRTP(packet *rtp.Packet) (int, error) {
 		Payload: packet.Payload,
 	}
 
-	b, err := clone.Marshal()
+	size := clone.MarshalSize()
+	if cap(s.writePlain) < size {
+		s.writePlain = make([]byte, size)
+	}
+	plain := s.writePlain[:size]
+	n, err := clone.MarshalTo(plain)
 	if err != nil {
 		return 0, err
 	}
+	plain = plain[:n]
 
 	s.senderRTCP.PacketCount++
 	s.senderRTCP.RTPTime = clone.Timestamp
 	s.senderRTCP.OctetCount += uint32(len(clone.Payload))
 
-	if b, err = s.Local.srtp.EncryptRTP(nil, b, nil); err != nil {
+	if s.writeCipher, err = s.Local.srtp.EncryptRTP(s.writeCipher[:0], plain, nil); err != nil {
 		return 0, err
 	}
 
-	return s.conn.WriteTo(b, s.Remote.addr)
+	return s.conn.WriteTo(s.writeCipher, s.Remote.addr)
 }
 
 func (s *Session) WriteRTCP(packet rtcp.Packet) (int, error) {
