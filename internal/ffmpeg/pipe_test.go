@@ -2,6 +2,7 @@ package ffmpeg
 
 import (
 	"bytes"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -188,5 +189,28 @@ func TestPipeUnsupported(t *testing.T) {
 			t.Fatal("partial NUT input still attached after probe failure")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestPipeExecQuery(t *testing.T) {
+	if got := pipeExecQuery(nil); got != nil {
+		t.Fatalf("pipeExecQuery(nil) = %v, want nil", got)
+	}
+	if got := pipeExecQuery(url.Values{"video": {"h264"}, "audio": {"opus"}}); got != nil {
+		t.Fatalf("pipeExecQuery(no timeouts) = %v, want nil", got)
+	}
+
+	got := pipeExecQuery(url.Values{
+		"video":        {"h264_smooth"},
+		"audio":        {"opus"},
+		"input":        {"nut"},
+		"timeout":      {"15"},
+		"starttimeout": {"20s"},
+	})
+	if got.Get("timeout") != "15" || got.Get("starttimeout") != "20s" {
+		t.Fatalf("got %v, want timeout=15 and starttimeout=20s", got)
+	}
+	if got.Get("audio") != "" || got.Get("video") != "" || got.Get("input") != "" {
+		t.Fatalf("unexpected ffmpeg params leaked into exec query: %v", got)
 	}
 }
