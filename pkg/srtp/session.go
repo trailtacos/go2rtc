@@ -63,9 +63,18 @@ func (s *Session) init() error {
 	}
 
 	s.senderRTCP.SSRC = s.Local.SSRC
-	s.senderTime = time.Now().Add(s.RTCPInterval)
+	s.senderTime = time.Time{}
 
 	return nil
+}
+
+const ntpEpochOffset = 2208988800 // seconds between 1900-01-01 and 1970-01-01
+
+// ntpTime converts a Go time to RFC 3550 64-bit NTP fixed-point format.
+func ntpTime(t time.Time) uint64 {
+	sec := uint64(t.Unix() + ntpEpochOffset)
+	frac := (uint64(t.Nanosecond()) << 32) / 1e9
+	return (sec << 32) | frac
 }
 
 func (s *Session) WriteRTP(packet *rtp.Packet) (int, error) {
@@ -73,10 +82,13 @@ func (s *Session) WriteRTP(packet *rtp.Packet) (int, error) {
 		return 0, nil // before init call
 	}
 
-	if now := time.Now(); now.After(s.senderTime) {
-		s.senderRTCP.NTPTime = uint64(now.UnixNano())
-		s.senderTime = now.Add(s.RTCPInterval)
-		_, _ = s.WriteRTCP(&s.senderRTCP)
+	if s.RTCPInterval > 0 {
+		if now := time.Now(); s.senderTime.IsZero() || now.After(s.senderTime) {
+			s.senderRTCP.NTPTime = ntpTime(now)
+			s.senderRTCP.RTPTime = packet.Timestamp
+			s.senderTime = now.Add(s.RTCPInterval)
+			_, _ = s.WriteRTCP(&s.senderRTCP)
+		}
 	}
 
 	clone := rtp.Packet{
