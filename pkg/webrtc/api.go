@@ -225,6 +225,10 @@ func newUDPMux(address string, filters *Filters) ice.UDPMux {
 	var muxes []ice.UDPMux
 	for _, addr := range addrs {
 		if ln, _ := net.ListenPacket(networkUDP, addr); ln != nil {
+			if uc, ok := ln.(*net.UDPConn); ok {
+				_ = uc.SetReadBuffer(4 * 1024 * 1024)
+				_ = uc.SetWriteBuffer(4 * 1024 * 1024)
+			}
 			OnNewListener(ln)
 			mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: ln})
 			muxes = append(muxes, mux)

@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -171,23 +172,66 @@ func GetPublicIP(address string) (net.IP, error) {
 	return xorAddr.IP, nil
 }
 
-var cachedIP net.IP
-var cachedTS time.Time
+var (
+	cachedIPMu         sync.Mutex
+	cachedIP           net.IP
+	cachedTS           time.Time
+	cachedIPRefreshing bool
+	publicIPFetcher    = GetPublicIP
+)
 
-func GetCachedPublicIP(stuns ...string) (net.IP, error) {
-	if now := time.Now(); now.After(cachedTS) {
-		for _, addr := range stuns {
-			if ip, _ := GetPublicIP(addr); ip != nil {
-				cachedIP = ip
-				cachedTS = now.Add(time.Minute * 5)
-				return ip, nil
-			}
+func fetchPublicIP(stuns []string) net.IP {
+	for _, addr := range stuns {
+		if ip, _ := publicIPFetcher(addr); ip != nil {
+			return ip
 		}
 	}
-	if cachedIP == nil {
-		return nil, errors.New("webrtc: can't get public IP")
+	return nil
+}
+
+// GetCachedPublicIP returns the cached public IP discovered via STUN.
+// Once populated, expired entries are refreshed asynchronously (stale-while-
+// revalidate) so active WebRTC handshakes never block on a STUN round-trip.
+func GetCachedPublicIP(stuns ...string) (net.IP, error) {
+	now := time.Now()
+
+	cachedIPMu.Lock()
+	ip := cachedIP
+	expired := now.After(cachedTS)
+	if ip != nil {
+		if expired && !cachedIPRefreshing && len(stuns) > 0 {
+			cachedIPRefreshing = true
+			servers := append([]string(nil), stuns...)
+			go func() {
+				fresh := fetchPublicIP(servers)
+				cachedIPMu.Lock()
+				if fresh != nil {
+					cachedIP = fresh
+					cachedTS = time.Now().Add(5 * time.Minute)
+				} else {
+					// Short retry backoff on transient STUN failure.
+					cachedTS = time.Now().Add(30 * time.Second)
+				}
+				cachedIPRefreshing = false
+				cachedIPMu.Unlock()
+			}()
+		}
+		cachedIPMu.Unlock()
+		return ip, nil
 	}
-	return cachedIP, nil
+	cachedIPMu.Unlock()
+
+	if len(stuns) > 0 {
+		if fresh := fetchPublicIP(stuns); fresh != nil {
+			cachedIPMu.Lock()
+			cachedIP = fresh
+			cachedTS = time.Now().Add(5 * time.Minute)
+			cachedIPMu.Unlock()
+			return fresh, nil
+		}
+	}
+
+	return nil, errors.New("webrtc: can't get public IP")
 }
 
 func IsIP(host string) bool {

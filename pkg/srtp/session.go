@@ -175,9 +175,25 @@ func (s *Session) ReadRTP(b []byte) {
 		return
 	}
 
-	if err = packet.Unmarshal(b); err != nil {
+	// DecryptRTP already unmarshaled packet.Header; slice payload directly
+	// instead of unmarshaling the RTP header a second time.
+	hdrSize := packet.Header.MarshalSize()
+	if hdrSize > len(b) {
 		return
 	}
+	end := len(b)
+	if packet.Header.Padding {
+		if end <= hdrSize {
+			return
+		}
+		padLen := int(b[end-1])
+		if padLen == 0 || hdrSize+padLen > end {
+			return
+		}
+		end -= padLen
+		packet.PaddingSize = byte(padLen)
+	}
+	packet.Payload = b[hdrSize:end]
 
 	seq := packet.SequenceNumber
 	if !s.recvInit {

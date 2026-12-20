@@ -152,6 +152,11 @@ func (c *Conn) Close() error {
 	return c.conn.Close()
 }
 
+// NetConn returns the underlying network connection wrapped by this encrypted HAP Conn.
+func (c *Conn) NetConn() net.Conn {
+	return c.conn
+}
+
 func (c *Conn) LocalAddr() net.Addr {
 	return c.conn.LocalAddr()
 }

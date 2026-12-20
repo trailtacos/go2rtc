@@ -26,12 +26,15 @@ type Consumer struct {
 
 	w io.WriteCloser
 
-	mu      sync.Mutex // serialize audio/video writes and muxer initialization
-	muxer   *Muxer
-	streams []Stream
-	video   bool
-	origin  time.Time // local time of the first frame written
-	err     error     // terminal muxer error, protected by mu
+	mu         sync.Mutex // serialize audio/video writes and muxer initialization
+	muxer      *Muxer
+	streams    []Stream
+	video      bool
+	started    bool
+	origin     time.Time // local time of the first frame written
+	annexbBuf  []byte    // scratch buffer for AVCC->Annex-B conversion under mu
+	headerDone chan struct{}
+	err        error // terminal muxer error, protected by mu
 
 	waiter  core.Waiter
 	stop    sync.Once
@@ -173,30 +176,26 @@ func (c *Consumer) writePacket(id uint8, codec *core.Codec, clock *inputClock, p
 	// Start with a keyframe when video is present. The first frame may
 	// also provide the dimensions missing from the codec metadata.
 	now := time.Now()
-	if c.muxer == nil {
+	if !c.started {
 		if c.video {
 			// Drop audio and interframes until the first decodable video frame.
 			// No separate startup buffer: FFmpeg starts from a clean keyframe.
-			if !codec.IsVideo() || !key || !videoDimensions(&c.streams[id], codec, data) {
+			if !codec.IsVideo() || !key {
+				return
+			}
+			if c.muxer == nil && !videoDimensions(&c.streams[id], codec, data) {
 				return
 			}
 		}
 
-		// Capture the common origin before writing headers to a blocking pipe.
+		// Capture the common origin before writing headers or the first frame.
 		c.origin = now
-		c.muxer, c.err = NewMuxer(c.w, c.streams)
-		if c.err == nil {
-			for name, value := range c.Metadata {
-				if c.err = c.muxer.WriteMetadata(name, value); c.err != nil {
-					break
-				}
+		if c.muxer == nil {
+			if !c.initMuxerLocked() {
+				return
 			}
 		}
-		if c.err != nil {
-			_ = c.w.Close()
-			c.waiter.Done(c.err)
-			return
-		}
+		c.started = true
 	}
 
 	pts := clock.timestamp(packet.Timestamp, now.Sub(c.origin), codec.ClockRate)
@@ -208,8 +207,10 @@ func (c *Consumer) writePacket(id uint8, codec *core.Codec, clock *inputClock, p
 	}
 
 	if codec.Name == core.CodecH264 || codec.Name == core.CodecH265 {
-		// Never modify a shared packet from the media graph.
-		data = annexb.DecodeAVCC(data, true)
+		// Convert into a reusable scratch buffer under mu so we never mutate
+		// a shared packet from the media graph or allocate per frame.
+		c.annexbBuf = append(c.annexbBuf[:0], data...)
+		data = annexb.DecodeAVCC(c.annexbBuf, false)
 		if len(data) == 0 {
 			return
 		}
@@ -232,9 +233,57 @@ func (c *Consumer) writePacket(id uint8, codec *core.Codec, clock *inputClock, p
 	c.Send += len(data)
 }
 
+// initMuxerLocked writes the NUT main/stream headers and optional metadata.
+// Caller must hold c.mu.
+func (c *Consumer) initMuxerLocked() bool {
+	if c.muxer != nil || c.err != nil {
+		return c.err == nil
+	}
+	c.muxer, c.err = NewMuxer(c.w, c.streams)
+	if c.err == nil {
+		for name, value := range c.Metadata {
+			if c.err = c.muxer.WriteMetadata(name, value); c.err != nil {
+				break
+			}
+		}
+	}
+	if c.err != nil {
+		_ = c.w.Close()
+		c.waiter.Done(c.err)
+		return false
+	}
+	return true
+}
+
+// canPrewriteHeaders reports whether every video stream already carries full
+// dimensions and extradata (e.g. cached H.264 SPS/PPS), allowing NUT headers
+// to be flushed immediately so FFmpeg can initialize in parallel with camera startup.
+func (c *Consumer) canPrewriteHeaders() bool {
+	if !c.video || len(c.streams) == 0 {
+		return false
+	}
+	for _, s := range c.streams {
+		if s.Class == classVideo && (s.Width == 0 || s.Height == 0 || len(s.Extra) == 0) {
+			return false
+		}
+	}
+	return true
+}
+
 // Start enables the registered senders. It does not wait for a keyframe or
 // for FFmpeg to consume the input.
 func (c *Consumer) Start() {
+	if c.canPrewriteHeaders() {
+		done := make(chan struct{})
+		c.headerDone = done
+		go func() {
+			defer close(done)
+			c.mu.Lock()
+			c.initMuxerLocked()
+			c.mu.Unlock()
+		}()
+	}
+
 	for _, sender := range c.Senders {
 		sender.Start()
 	}
@@ -258,6 +307,9 @@ func (c *Consumer) Stop() error {
 
 		for _, sender := range c.Senders {
 			sender.Wait()
+		}
+		if c.headerDone != nil {
+			<-c.headerDone
 		}
 		c.waiter.Done(nil)
 	})

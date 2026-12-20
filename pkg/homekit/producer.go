@@ -5,11 +5,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -339,12 +341,14 @@ func (c *Client) Start() error {
 
 	stream, err := camera.PrepareStreamWithAccessory(c.hap, c.acc, c.videoSession, c.audioSession)
 	if err != nil && c.reused {
-		// First try refreshing /accessories on the existing pooled HAP socket
-		// in case the cached slot became busy (e.g. Apple Home took Slot 0)
-		// while the TCP session itself is still healthy.
-		if freshAcc, accErr := c.hap.GetFirstAccessory(); accErr == nil {
-			c.acc = freshAcc
-			stream, err = camera.PrepareStreamWithAccessory(c.hap, c.acc, c.videoSession, c.audioSession)
+		// If the error is a slot/protocol error rather than a dead socket,
+		// refresh /accessories on the existing pooled HAP socket first
+		// (e.g. Apple Home took Slot 0 while our TCP session is still healthy).
+		if !isTransportError(err) {
+			if freshAcc, accErr := c.hap.GetFirstAccessory(); accErr == nil {
+				c.acc = freshAcc
+				stream, err = camera.PrepareStreamWithAccessory(c.hap, c.acc, c.videoSession, c.audioSession)
+			}
 		}
 		if err != nil {
 			// Pooled HAP socket went stale; transparently re-dial once.
@@ -481,6 +485,19 @@ func (c *Client) Stop() error {
 	}
 
 	return c.Connection.Stop()
+}
+
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func (c *Client) trackByKind(kind string) *core.Receiver {

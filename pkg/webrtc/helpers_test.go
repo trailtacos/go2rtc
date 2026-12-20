@@ -2,8 +2,11 @@ package webrtc
 
 import (
 	"fmt"
+	"net"
 	"reflect"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/pion/ice/v4"
@@ -121,4 +124,60 @@ func TestUnmarshalICEServers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetCachedPublicIPStaleWhileRevalidate(t *testing.T) {
+	origFetcher := publicIPFetcher
+	t.Cleanup(func() {
+		cachedIPMu.Lock()
+		cachedIP = nil
+		cachedTS = time.Time{}
+		cachedIPRefreshing = false
+		publicIPFetcher = origFetcher
+		cachedIPMu.Unlock()
+	})
+
+	gate := make(chan struct{})
+	var calls atomic.Int32
+	publicIPFetcher = func(string) (net.IP, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			return net.ParseIP("203.0.113.10"), nil
+		}
+		<-gate
+		return net.ParseIP("203.0.113.20"), nil
+	}
+
+	// Cold fetch populates the cache.
+	ip1, err := GetCachedPublicIP("stun.example:3478")
+	if err != nil || ip1.String() != "203.0.113.10" {
+		t.Fatalf("cold fetch = %v, %v", ip1, err)
+	}
+
+	// Expire the cache; next call must return stale IP immediately without blocking on gate.
+	cachedIPMu.Lock()
+	cachedTS = time.Now().Add(-time.Second)
+	cachedIPMu.Unlock()
+
+	start := time.Now()
+	ip2, err := GetCachedPublicIP("stun.example:3478")
+	elapsed := time.Since(start)
+	if err != nil || ip2.String() != "203.0.113.10" {
+		t.Fatalf("stale fetch = %v, %v", ip2, err)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("stale-while-revalidate blocked for %v", elapsed)
+	}
+
+	// Unblock background refresh and wait for the updated IP to take effect.
+	close(gate)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ip3, _ := GetCachedPublicIP("stun.example:3478")
+		if ip3 != nil && ip3.String() == "203.0.113.20" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("background STUN refresh did not update cachedIP")
 }
