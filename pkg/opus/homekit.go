@@ -36,15 +36,30 @@ const (
 	timestamp60 = 16000 * 0.060
 )
 
-// repackToHAP20 - just fix RTP timestamp from RFC 7587 to RFC 3550
+// repackToHAP20 rescales RFC 7587 48 kHz Opus RTP timestamps to HAP's 16 kHz
+// RFC 3550 clock while preserving silence/DTX gaps and packet loss timing.
 func repackToHAP20(handler core.HandlerFunc) core.HandlerFunc {
-	var timestamp uint32
+	var initialized bool
+	var prevInTS uint32
+	var outTS uint32
 
 	return func(pkt *rtp.Packet) {
-		timestamp += timestamp20
+		if !initialized {
+			prevInTS = pkt.Timestamp
+			outTS = timestamp20
+			initialized = true
+		} else {
+			delta48 := pkt.Timestamp - prevInTS
+			prevInTS = pkt.Timestamp
+			delta16 := delta48 / 3
+			if delta16 == 0 || delta16 > 16000*10 {
+				delta16 = timestamp20
+			}
+			outTS += delta16
+		}
 
 		clone := *pkt
-		clone.Timestamp = timestamp
+		clone.Timestamp = outTS
 		handler(&clone)
 	}
 }
