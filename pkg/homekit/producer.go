@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -42,6 +43,8 @@ type Client struct {
 
 	videoSession *srtp.Session
 	audioSession *srtp.Session
+	videoTrack   atomic.Pointer[core.Receiver]
+	audioTrack   atomic.Pointer[core.Receiver]
 
 	stream   *camera.Stream
 	stopCh   chan struct{}
@@ -234,6 +237,20 @@ func (c *Client) GetMedias() []*core.Media {
 	return c.Medias
 }
 
+func (c *Client) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, error) {
+	track, err := c.Connection.GetTrack(media, codec)
+	if err != nil {
+		return nil, err
+	}
+	switch codec.Kind() {
+	case core.KindVideo:
+		c.videoTrack.Store(track)
+	case core.KindAudio:
+		c.audioTrack.Store(track)
+	}
+	return track, nil
+}
+
 func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiver) error {
 	sender := core.NewSender(media, codec)
 
@@ -321,9 +338,15 @@ func (c *Client) Start() error {
 	}
 
 	videoTrack := c.trackByKind(core.KindVideo)
+	if videoTrack != nil {
+		c.videoTrack.Store(videoTrack)
+	}
 	videoCodec := trackToVideo(videoTrack, &c.videoConfig.Codecs[0], c.MaxWidth, c.MaxHeight)
 
 	audioTrack := c.trackByKind(core.KindAudio)
+	if audioTrack != nil {
+		c.audioTrack.Store(audioTrack)
+	}
 	audioCodec := trackToAudio(audioTrack, &c.audioConfig.Codecs[0])
 
 	c.mu.Lock()
@@ -392,22 +415,25 @@ func (c *Client) Start() error {
 			c.Recv += len(packet.Payload)
 		}
 
-		if audioTrack != nil {
-			c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
-				audioTrack.WriteRTP(packet)
+		// Always install the audio RTP handler so audio consumers that attach
+		// after Start() (e.g. when a video-only FFmpeg producer starts HomeKit
+		// first and WebRTC/RTSP subscribes directly to HomeKit audio) receive
+		// packets immediately without restarting the HomeKit session.
+		c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
+			if tr := c.audioTrack.Load(); tr != nil {
+				tr.WriteRTP(packet)
 				c.Recv += len(packet.Payload)
 			}
 		}
-	} else if audioTrack != nil {
-		c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
-			deadline.Reset(core.ConnDeadline)
-			audioTrack.WriteRTP(packet)
-			c.Recv += len(packet.Payload)
-		}
 	} else {
-		// Backchannel-only session: keep alive on incoming audio/video RTP.
+		// Audio-only or backchannel-only session: keep alive on incoming audio RTP
+		// and forward packets whenever an audio receiver is attached.
 		c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
 			deadline.Reset(core.ConnDeadline)
+			if tr := c.audioTrack.Load(); tr != nil {
+				tr.WriteRTP(packet)
+				c.Recv += len(packet.Payload)
+			}
 		}
 	}
 

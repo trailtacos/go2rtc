@@ -230,6 +230,16 @@ func (c *Conn) getAnswer(hints map[string]*core.Codec) (answer string, err error
 
 // GetCompleteAnswer - get SDP answer with candidates inside
 func (c *Conn) GetCompleteAnswer(candidates []string, filter func(*webrtc.ICECandidate) bool) (string, error) {
+	return c.getCompleteAnswer(nil, candidates, filter)
+}
+
+// GetCompleteAnswerWithHints - get SDP answer with candidates inside using
+// pre-known outgoing media codecs before AddTrack binds the real stream senders.
+func (c *Conn) GetCompleteAnswerWithHints(hints map[string]*core.Codec, candidates []string, filter func(*webrtc.ICECandidate) bool) (string, error) {
+	return c.getCompleteAnswer(hints, candidates, filter)
+}
+
+func (c *Conn) getCompleteAnswer(hints map[string]*core.Codec, candidates []string, filter func(*webrtc.ICECandidate) bool) (string, error) {
 	done := make(chan struct{}, 1)
 
 	c.pc.OnICECandidate(func(candidate *webrtc.ICECandidate) {
@@ -246,7 +256,7 @@ func (c *Conn) GetCompleteAnswer(candidates []string, filter func(*webrtc.ICECan
 	})
 	defer c.pc.OnICECandidate(nil)
 
-	answer, err := c.GetAnswer()
+	answer, err := c.getAnswer(hints)
 	if err != nil {
 		return "", err
 	}
