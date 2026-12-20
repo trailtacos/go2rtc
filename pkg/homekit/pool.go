@@ -37,7 +37,7 @@ func takePooledHAP(key string) (*hap.Client, *hap.Accessory) {
 	if !ok || entry.client == nil {
 		return nil, nil
 	}
-	if time.Since(entry.lastUsed) > hapPoolMaxIdle {
+	if time.Since(entry.lastUsed) > hapPoolMaxIdle || !connAlive(entry.client.Conn) {
 		_ = entry.client.Close()
 		return nil, nil
 	}

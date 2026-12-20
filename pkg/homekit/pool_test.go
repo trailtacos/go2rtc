@@ -154,3 +154,47 @@ func TestGetMediasReusedStaleRedials(t *testing.T) {
 		t.Fatal("expected reused=false after transparent redial")
 	}
 }
+
+func TestHAPPoolDiscardsPeerClosedTCPConn(t *testing.T) {
+	t.Cleanup(resetHAPPool)
+	resetHAPPool()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+
+	cliConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvConn := <-accepted
+
+	h := &hap.Client{DeviceAddress: ln.Addr().String(), Conn: cliConn}
+	acc := &hap.Accessory{AID: 1}
+	putPooledHAP("homekit://tcp-alive", h, acc)
+
+	// Alive idle TCP connection must be reused.
+	got, _ := takePooledHAP("homekit://tcp-alive")
+	if got != h {
+		t.Fatal("expected alive pooled TCP client to be returned")
+	}
+
+	// Put it back, then close the peer side (FIN) while idle.
+	putPooledHAP("homekit://tcp-alive", h, acc)
+	_ = srvConn.Close()
+	time.Sleep(20 * time.Millisecond)
+
+	if got2, _ := takePooledHAP("homekit://tcp-alive"); got2 != nil {
+		t.Fatal("expected peer-closed pooled TCP client to be discarded")
+	}
+}
