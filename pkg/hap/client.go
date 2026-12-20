@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/hap/chacha20poly1305"
@@ -41,6 +42,7 @@ type Client struct {
 
 	Conn   net.Conn
 	reader *bufio.Reader
+	reqMu  sync.Mutex
 
 	res chan *http.Response
 	err error

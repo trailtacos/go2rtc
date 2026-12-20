@@ -25,6 +25,7 @@ type Session struct {
 	RTCPInterval time.Duration
 
 	writeMu    sync.Mutex
+	writeSeq   uint16
 	senderRTCP rtcp.SenderReport
 	senderTime time.Time
 
@@ -88,6 +89,15 @@ func ntpTime(t time.Time) uint64 {
 	return (sec << 32) | frac
 }
 
+// ResetSenderReport schedules an immediate RFC 3550 RTCP Sender Report before
+// the next outgoing RTP packet (for example, when a new talkback speaker joins
+// an existing SRTP session).
+func (s *Session) ResetSenderReport() {
+	s.writeMu.Lock()
+	s.senderTime = time.Time{}
+	s.writeMu.Unlock()
+}
+
 func (s *Session) WriteRTP(packet *rtp.Packet) (int, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -105,12 +115,14 @@ func (s *Session) WriteRTP(packet *rtp.Packet) (int, error) {
 		}
 	}
 
+	s.writeSeq++
+
 	clone := rtp.Packet{
 		Header: rtp.Header{
 			Version:        2,
 			Marker:         packet.Marker,
 			PayloadType:    s.PayloadType,
-			SequenceNumber: packet.SequenceNumber,
+			SequenceNumber: s.writeSeq,
 			Timestamp:      packet.Timestamp,
 			SSRC:           s.Local.SSRC,
 		},
