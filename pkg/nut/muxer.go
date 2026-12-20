@@ -93,7 +93,9 @@ func NewMuxer(w io.Writer, streams []Stream) (*Muxer, error) {
 	m.baseCount = uint64(len(bases))
 
 	initCRC()
-	m.write([]byte(fileID))
+	// Coalesce fileID, main header, and all stream headers into a single
+	// contiguous Write so pipes deliver the full NUT header atomically.
+	out := append(m.frameBuf[:0], fileID...)
 
 	// Main header: version, stream count, max_distance, time base count.
 	b := appendFields(nil, 3, uint64(len(streams)), muxDistance, m.baseCount)
@@ -115,9 +117,9 @@ func NewMuxer(w io.Writer, streams []Stream) (*Muxer, error) {
 	// Six fields: pts_delta, size_mul, stream_id, size_lsb, reserved_count, count.
 	b = appendFields(b, flagInvalid, 6, 0, 1, 0, 0, 0, remaining)
 	b = appendFields(b, 0) // no elision prefixes
-	m.writeHeader(mainCode, b)
+	out = m.appendHeader(out, mainCode, b)
 
-	// Write one stream header for each registered track.
+	// Append one stream header for each registered track.
 	for i, s := range streams {
 		b = appendFields(b[:0], uint64(i), uint64(s.Class), uint64(len(s.Tag)))
 		b = append(b, s.Tag...)
@@ -142,8 +144,11 @@ func NewMuxer(w io.Writer, streams []Stream) (*Muxer, error) {
 			b = appendFields(b, uint64(s.SampleRate), 1, uint64(s.Channels))
 		}
 
-		m.writeHeader(streamCode, b)
+		out = m.appendHeader(out, streamCode, b)
 	}
+
+	m.frameBuf = out
+	m.write(out)
 
 	if m.err != nil {
 		return nil, m.err
