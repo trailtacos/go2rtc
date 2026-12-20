@@ -209,3 +209,32 @@ func TestStopProducersRechecksPending(t *testing.T) {
 		t.Fatal("unused producer was not stopped after negotiation")
 	}
 }
+
+func TestNewPreservesIdenticalStream(t *testing.T) {
+	resetTestStreams(t)
+	HandleFunc("test", func(string) (core.Producer, error) { return &testProducer{}, nil })
+
+	s1, err := New("cam", "test:a", "test:b")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-registering the same name with identical sources must keep the same
+	// Stream instance so active consumers/producers are not orphaned.
+	s2, err := New("cam", "test:a", "test:b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2 != s1 {
+		t.Fatal("expected New with identical sources to preserve existing Stream")
+	}
+
+	// Changing sources must replace the stream with the new configuration.
+	s3, err := New("cam", "test:a", "test:c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s3 == s1 {
+		t.Fatal("expected New with different sources to replace Stream")
+	}
+}

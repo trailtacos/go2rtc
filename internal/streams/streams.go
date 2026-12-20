@@ -4,6 +4,7 @@ import (
 	"errors"
 	"maps"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -60,6 +61,13 @@ func New(name string, sources ...string) (*Stream, error) {
 		if err := Validate(source); err != nil {
 			return nil, err
 		}
+	}
+
+	// Preserve an existing stream when re-registered with the exact same
+	// sources (e.g. Home Assistant calling PUT /api/streams before each
+	// WebRTC offer) so active consumers stay visible and share producers.
+	if existing := Get(name); existing != nil && slices.Equal(existing.Sources(), sources) {
+		return existing, nil
 	}
 
 	stream := NewStream(sources)
