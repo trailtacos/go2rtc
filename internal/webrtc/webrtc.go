@@ -1,9 +1,14 @@
 package webrtc
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"errors"
 	"net"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
 	"github.com/AlexxIT/go2rtc/internal/api/ws"
@@ -90,11 +95,13 @@ func Init() {
 	}
 
 	PeerConnection = func(active bool) (*pion.PeerConnection, error) {
+		conf := pionConf
+		conf.Certificates = getCertificates()
 		// active - client, passive - server
 		if active {
-			return clientAPI.NewPeerConnection(pionConf)
+			return clientAPI.NewPeerConnection(conf)
 		} else {
-			return serverAPI.NewPeerConnection(pionConf)
+			return serverAPI.NewPeerConnection(conf)
 		}
 	}
 
@@ -115,6 +122,33 @@ var serverAPI, clientAPI *pion.API
 var log zerolog.Logger
 
 var PeerConnection func(active bool) (*pion.PeerConnection, error)
+
+var (
+	dtlsCertMu sync.Mutex
+	dtlsCert   *pion.Certificate
+)
+
+// getCertificates returns a cached self-signed ECDSA P-256 DTLS certificate
+// rotated at least 24 hours before expiry, avoiding per-PeerConnection keygen.
+func getCertificates() []pion.Certificate {
+	dtlsCertMu.Lock()
+	defer dtlsCertMu.Unlock()
+
+	if dtlsCert != nil && time.Now().Add(24*time.Hour).Before(dtlsCert.Expires()) {
+		return []pion.Certificate{*dtlsCert}
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil
+	}
+	cert, err := pion.GenerateCertificate(key)
+	if err != nil {
+		return nil
+	}
+	dtlsCert = cert
+	return []pion.Certificate{*dtlsCert}
+}
 
 func asyncHandler(tr *ws.Transport, msg *ws.Message) (err error) {
 	var stream *streams.Stream
@@ -164,7 +198,11 @@ func asyncHandler(tr *ws.Transport, msg *ws.Message) (err error) {
 	if offer.ICEServers == nil {
 		pc, err = PeerConnection(false)
 	} else {
-		pc, err = serverAPI.NewPeerConnection(pion.Configuration{ICEServers: offer.ICEServers})
+		pc, err = serverAPI.NewPeerConnection(pion.Configuration{
+			ICEServers:   offer.ICEServers,
+			SDPSemantics: pion.SDPSemanticsUnifiedPlanWithFallback,
+			Certificates: getCertificates(),
+		})
 	}
 	if err != nil {
 		log.Error().Err(err).Caller().Send()

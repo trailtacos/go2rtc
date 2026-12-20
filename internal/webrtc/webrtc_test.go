@@ -52,3 +52,19 @@ func TestWebRTCAPIv2(t *testing.T) {
 		t.Fatalf("ICE server URL = %q, want stun:stun.l.google.com:19302", got)
 	}
 }
+
+func TestGetCertificatesReusesValidCert(t *testing.T) {
+	c1 := getCertificates()
+	c2 := getCertificates()
+	if len(c1) != 1 || len(c2) != 1 {
+		t.Fatalf("expected 1 cert, got %d and %d", len(c1), len(c2))
+	}
+	fp1, err1 := c1[0].GetFingerprints()
+	fp2, err2 := c2[0].GetFingerprints()
+	if err1 != nil || err2 != nil || len(fp1) == 0 || len(fp2) == 0 {
+		t.Fatalf("GetFingerprints failed: %v %v", err1, err2)
+	}
+	if fp1[0].Value != fp2[0].Value {
+		t.Fatalf("expected reused DTLS certificate, got %s vs %s", fp1[0].Value, fp2[0].Value)
+	}
+}
