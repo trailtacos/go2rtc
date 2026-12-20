@@ -33,6 +33,10 @@ type Client struct {
 	stream *camera.Stream
 	mu     sync.Mutex
 
+	audioTxMu     sync.Mutex
+	audioOutTS    uint32
+	audioLastSend time.Time
+
 	MaxWidth  int `json:"-"`
 	MaxHeight int `json:"-"`
 	Bitrate   int `json:"-"` // in bits/s
@@ -149,14 +153,45 @@ func (c *Client) GetMedias() []*core.Media {
 
 func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiver) error {
 	sender := core.NewSender(media, codec)
+
+	var sessionInit bool
+	var tsOffset uint32
+
 	sender.Handler = func(packet *rtp.Packet) {
 		c.mu.Lock()
 		sess := c.audioSession
 		c.mu.Unlock()
-		if sess != nil {
-			if n, err := sess.WriteRTP(packet); err == nil {
-				c.Send += n
+		if sess == nil {
+			return
+		}
+
+		out := *packet
+		c.audioTxMu.Lock()
+		now := time.Now()
+		if !sessionInit {
+			sessionInit = true
+			if !c.audioLastSend.IsZero() {
+				// Advance smoothly from the previous talkback session on this
+				// HomeKit stream so the camera's 16 kHz jitter buffer never
+				// sees a backwards RTP timestamp jump on repeated Talk presses.
+				elapsed := now.Sub(c.audioLastSend)
+				if elapsed < 20*time.Millisecond {
+					elapsed = 20 * time.Millisecond
+				}
+				baseTS := c.audioOutTS + uint32(elapsed*16000/time.Second)
+				tsOffset = baseTS - packet.Timestamp
+				if r, ok := any(sess).(interface{ ResetSenderReport() }); ok {
+					r.ResetSenderReport()
+				}
 			}
+		}
+		out.Timestamp = packet.Timestamp + tsOffset
+		c.audioOutTS = out.Timestamp
+		c.audioLastSend = now
+		c.audioTxMu.Unlock()
+
+		if n, err := sess.WriteRTP(&out); err == nil {
+			c.Send += n
 		}
 	}
 
