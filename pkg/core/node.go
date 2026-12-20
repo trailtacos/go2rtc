@@ -32,6 +32,7 @@ type Node struct {
 	childs   []*Node
 	parent   *Node
 	keyframe func()
+	onChild  func(child *Node)
 
 	mu sync.Mutex
 }
@@ -43,6 +44,9 @@ func (n *Node) WithParent(parent *Node) *Node {
 
 func (n *Node) AppendChild(child *Node) {
 	n.mu.Lock()
+	if n.onChild != nil {
+		n.onChild(child)
+	}
 	n.childs = append(n.childs, child)
 	n.mu.Unlock()
 
