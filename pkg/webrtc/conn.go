@@ -148,7 +148,7 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
 				}
 			})
 			for _, sender := range c.Senders {
-				sender.Start()
+				sender.FlushAndStart()
 			}
 		case webrtc.PeerConnectionStateDisconnected, webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
 			// disconnect event comes earlier, than failed

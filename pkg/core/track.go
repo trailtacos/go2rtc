@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/pion/rtp"
 )
@@ -230,6 +231,47 @@ func (s *Sender) Start() {
 		}
 		close(s.done)
 	}(s.buf)
+}
+
+// FlushAndStart discards stale packets buffered before Start (for example,
+// while a WebRTC PeerConnection completes ICE/DTLS), replays the parent's
+// freshest cached GOP if present, and starts delivering live packets.
+// Non-GOP-cached video tracks keep their buffered packets so an initial
+// keyframe is not lost.
+func (s *Sender) FlushAndStart() {
+	s.mu.Lock()
+	if s.buf == nil || s.done != nil {
+		s.mu.Unlock()
+		return
+	}
+	parent := s.parent
+	isAudio := s.Codec != nil && s.Codec.IsAudio()
+	s.mu.Unlock()
+
+	if parent != nil {
+		parent.mu.Lock()
+		hasGOPReplay := parent.onChild != nil && slices.Contains(parent.childs, &s.Node)
+		if hasGOPReplay || isAudio {
+			s.mu.Lock()
+			if s.buf != nil && s.done == nil {
+			drain:
+				for {
+					select {
+					case <-s.buf:
+					default:
+						break drain
+					}
+				}
+			}
+			s.mu.Unlock()
+			if hasGOPReplay {
+				parent.onChild(&s.Node)
+			}
+		}
+		parent.mu.Unlock()
+	}
+
+	s.Start()
 }
 
 func (s *Sender) Wait() {
