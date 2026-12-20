@@ -425,6 +425,29 @@ func ExchangeSDP(stream *streams.Stream, offer, desc, userAgent string) (answer 
 	if IsConsumer(conn) {
 		conn.Mode = core.ModePassiveConsumer
 
+		if hints := matchEarlyMedias(conn.GetMedias(), stream.CachedMedias()); hints != nil {
+			answer, err = conn.GetCompleteAnswerWithHints(hints, GetCandidates(), FilterCandidate)
+			log.Trace().Msgf("[webrtc] early answer\n%s", answer)
+			if err != nil {
+				log.Error().Err(err).Caller().Send()
+				_ = conn.Close()
+				return
+			}
+
+			go func() {
+				if addErr := stream.AddConsumer(conn); addErr != nil {
+					log.Warn().Err(addErr).Caller().Send()
+					stream.InvalidateCachedMedias()
+					_ = conn.Close()
+					return
+				}
+				if conn.IsClosed() {
+					stream.RemoveConsumer(conn)
+				}
+			}()
+			return
+		}
+
 		// 2. AddConsumer, so we get new tracks
 		if err = stream.AddConsumer(conn); err != nil {
 			log.Warn().Err(err).Caller().Send()
