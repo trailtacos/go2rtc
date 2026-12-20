@@ -7,7 +7,7 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/hap"
 )
 
-const hapPoolMaxIdle = 2 * time.Minute
+const hapPoolMaxIdle = 15 * time.Minute
 
 type pooledHAP struct {
 	client   *hap.Client

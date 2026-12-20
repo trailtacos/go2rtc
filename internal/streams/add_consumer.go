@@ -141,6 +141,10 @@ func (s *Stream) addConsumer(cons core.Consumer, consMedias []*core.Media, isNew
 
 	if isNew {
 		s.mu.Lock()
+		if s.stopTimer != nil {
+			s.stopTimer.Stop()
+			s.stopTimer = nil
+		}
 		s.consumers = append(s.consumers, cons)
 		s.mu.Unlock()
 	}

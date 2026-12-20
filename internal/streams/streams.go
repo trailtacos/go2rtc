@@ -16,12 +16,15 @@ import (
 
 func Init() {
 	var cfg struct {
-		Streams map[string]any    `yaml:"streams"`
-		Publish map[string]any    `yaml:"publish"`
-		Preload map[string]string `yaml:"preload"`
+		Streams   map[string]any    `yaml:"streams"`
+		Publish   map[string]any    `yaml:"publish"`
+		Preload   map[string]string `yaml:"preload"`
+		StopDelay time.Duration     `yaml:"stop_delay"`
 	}
 
 	app.LoadConfig(&cfg)
+
+	stopDelay = cfg.StopDelay
 
 	log = app.GetLogger("streams")
 
@@ -229,6 +232,7 @@ func GetOrPatch(query url.Values) (*Stream, error) {
 }
 
 var log zerolog.Logger
+var stopDelay time.Duration
 
 // streams map
 

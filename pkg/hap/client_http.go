@@ -2,6 +2,7 @@ package hap
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
@@ -20,7 +21,13 @@ const (
 )
 
 func (c *Client) Do(req *http.Request) (*http.Response, error) {
-	if err := req.Write(c.Conn); err != nil {
+	// Buffer the full HTTP request so encrypted HAP connections emit a single
+	// ChaCha20-Poly1305 frame and single TCP flush instead of one per header line.
+	var buf bytes.Buffer
+	if err := req.Write(&buf); err != nil {
+		return nil, err
+	}
+	if _, err := c.Conn.Write(buf.Bytes()); err != nil {
 		return nil, err
 	}
 	if c.res != nil {

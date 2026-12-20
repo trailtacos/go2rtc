@@ -133,3 +133,105 @@ func TestReceiverGOPCacheTimestampCompression(t *testing.T) {
 		t.Fatalf("original packets were mutated: %d, %d, %d", p1.Timestamp, p2a.Timestamp, p3.Timestamp)
 	}
 }
+
+func TestSenderFlushAndStartDropsStaleAndReplaysLatestGOP(t *testing.T) {
+	isKey := func(p *Packet) bool {
+		return len(p.Payload) > 0 && p.Payload[0] == 1
+	}
+
+	// 1. GOP-cached video: pre-DTLS stale GOP + frames are flushed and replaced
+	// by the freshest GOP at FlushAndStart().
+	vCodec := &Codec{Name: CodecH264}
+	vMedia := &Media{Kind: KindVideo, Direction: DirectionRecvonly, Codecs: []*Codec{vCodec}}
+	vRecv := NewReceiver(vMedia, vCodec)
+	vRecv.EnableGOPCache(16, 4096, isKey)
+
+	// Old GOP present when sender binds (before ICE/DTLS).
+	vRecv.WriteRTP(&rtp.Packet{Header: rtp.Header{SequenceNumber: 1, Timestamp: 1000}, Payload: []byte{1}})
+	vRecv.WriteRTP(&rtp.Packet{Header: rtp.Header{SequenceNumber: 2, Timestamp: 4000}, Payload: []byte{0}})
+
+	var gotV []uint16
+	var gotVTS []uint32
+	vDone := make(chan struct{})
+	vSender := NewSender(vMedia, vCodec)
+	vSender.Handler = func(p *rtp.Packet) {
+		gotV = append(gotV, p.SequenceNumber)
+		gotVTS = append(gotVTS, p.Timestamp)
+		if len(gotV) == 3 {
+			close(vDone)
+		}
+	}
+	vSender.Bind(vRecv)
+
+	// New GOP arrives while ICE/DTLS is handshaking (before FlushAndStart).
+	vRecv.WriteRTP(&rtp.Packet{Header: rtp.Header{SequenceNumber: 10, Timestamp: 90000}, Payload: []byte{1}})
+	vRecv.WriteRTP(&rtp.Packet{Header: rtp.Header{SequenceNumber: 11, Timestamp: 93000}, Payload: []byte{0}})
+
+	vSender.FlushAndStart()
+	// Live frame arrives right after DTLS connects.
+	vRecv.WriteRTP(&rtp.Packet{Header: rtp.Header{SequenceNumber: 12, Timestamp: 96000}, Payload: []byte{0}})
+	<-vDone
+	vSender.Close()
+	vSender.Wait()
+
+	wantV := []uint16{10, 11, 12}
+	for i := range wantV {
+		if gotV[i] != wantV[i] {
+			t.Fatalf("GOP video seqs = %v, want %v", gotV, wantV)
+		}
+	}
+	// Replayed GOP (10, 11) should be compressed ending at 93000, followed by live 96000.
+	if gotVTS[0] != 93000-90 || gotVTS[1] != 93000 || gotVTS[2] != 96000 {
+		t.Fatalf("GOP video TS = %v, want [%d 93000 96000]", gotVTS, 93000-90)
+	}
+
+	// 2. Audio: stale pre-DTLS packets are flushed so NetEq starts clean.
+	aCodec := &Codec{Name: CodecOpus, ClockRate: 48000}
+	aMedia := &Media{Kind: KindAudio, Direction: DirectionRecvonly, Codecs: []*Codec{aCodec}}
+	aRecv := NewReceiver(aMedia, aCodec)
+
+	var gotA []uint16
+	aDone := make(chan struct{})
+	aSender := NewSender(aMedia, aCodec)
+	aSender.Handler = func(p *rtp.Packet) {
+		gotA = append(gotA, p.SequenceNumber)
+		if len(gotA) == 1 {
+			close(aDone)
+		}
+	}
+	aSender.Bind(aRecv)
+
+	// Stale pre-DTLS audio packets.
+	aRecv.WriteRTP(&rtp.Packet{Header: rtp.Header{SequenceNumber: 100}, Payload: []byte{0xAA}})
+	aRecv.WriteRTP(&rtp.Packet{Header: rtp.Header{SequenceNumber: 101}, Payload: []byte{0xAA}})
+
+	aSender.FlushAndStart()
+	aRecv.WriteRTP(&rtp.Packet{Header: rtp.Header{SequenceNumber: 102}, Payload: []byte{0xAA}})
+	<-aDone
+	aSender.Close()
+	aSender.Wait()
+	if len(gotA) != 1 || gotA[0] != 102 {
+		t.Fatalf("audio seqs = %v, want [102]", gotA)
+	}
+
+	// 3. Non-GOP-cached video: buffered packets must be preserved so initial keyframe isn't lost.
+	rawRecv := NewReceiver(vMedia, vCodec)
+	var gotRaw []uint16
+	rawDone := make(chan struct{})
+	rawSender := NewSender(vMedia, vCodec)
+	rawSender.Handler = func(p *rtp.Packet) {
+		gotRaw = append(gotRaw, p.SequenceNumber)
+		if len(gotRaw) == 1 {
+			close(rawDone)
+		}
+	}
+	rawSender.Bind(rawRecv)
+	rawRecv.WriteRTP(&rtp.Packet{Header: rtp.Header{SequenceNumber: 55}, Payload: []byte{1}})
+	rawSender.FlushAndStart()
+	<-rawDone
+	rawSender.Close()
+	rawSender.Wait()
+	if len(gotRaw) != 1 || gotRaw[0] != 55 {
+		t.Fatalf("non-cached video seqs = %v, want [55]", gotRaw)
+	}
+}

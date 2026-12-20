@@ -71,7 +71,7 @@ func openPipeInput(source string, args *sourceArgs) (core.Producer, error) {
 		// Return cleanup even when only some of the requested tracks matched.
 		// Exec calls it after the process exits without blocking Open.
 		return func() {
-			stream.RemoveConsumer(cons)
+			stream.RemoveConsumerForProducer(cons)
 		}, cons.err
 	})
 }

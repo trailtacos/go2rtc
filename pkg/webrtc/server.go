@@ -193,7 +193,7 @@ transeivers:
 	// start new senders after renegotiation, because connected state already passed
 	if c.pc.ConnectionState() == webrtc.PeerConnectionStateConnected {
 		for _, sender := range c.Senders {
-			sender.Start()
+			sender.FlushAndStart()
 		}
 	}
 

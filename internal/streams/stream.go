@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 )
@@ -14,6 +15,7 @@ type Stream struct {
 	consumers []core.Consumer
 	mu        sync.Mutex
 	pending   atomic.Int32
+	stopTimer *time.Timer
 }
 
 func NewStream(source any) *Stream {
@@ -81,6 +83,16 @@ func (s *Stream) SetSource(source string) {
 }
 
 func (s *Stream) RemoveConsumer(cons core.Consumer) {
+	s.removeConsumer(cons, stopDelay)
+}
+
+// RemoveConsumerForProducer removes an internal producer-input consumer
+// (such as FFmpeg's stdin pipe) and stops unused upstream producers immediately.
+func (s *Stream) RemoveConsumerForProducer(cons core.Consumer) {
+	s.removeConsumer(cons, 0)
+}
+
+func (s *Stream) removeConsumer(cons core.Consumer, delay time.Duration) {
 	_ = cons.Stop()
 
 	s.mu.Lock()
@@ -90,9 +102,29 @@ func (s *Stream) RemoveConsumer(cons core.Consumer) {
 			break
 		}
 	}
+	if delay > 0 {
+		if s.stopTimer != nil {
+			s.stopTimer.Stop()
+		}
+		s.stopTimer = time.AfterFunc(delay, s.stopProducers)
+		s.mu.Unlock()
+		s.pruneUnusedTracks()
+		return
+	}
 	s.mu.Unlock()
 
 	s.stopProducers()
+}
+
+func (s *Stream) pruneUnusedTracks() {
+	for _, producer := range s.getProducers() {
+		producer.mu.Lock()
+		producer.pruneSenders()
+		if conn, ok := producer.conn.(interface{ StopUnusedTracks() }); ok {
+			conn.StopUnusedTracks()
+		}
+		producer.mu.Unlock()
+	}
 }
 
 func (s *Stream) AddProducer(prod core.Producer) {
