@@ -1,6 +1,7 @@
 package webrtc
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -102,8 +103,8 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
 			}()
 		}
 
+		b := make([]byte, ReceiveMTU)
 		for {
-			b := make([]byte, ReceiveMTU)
 			n, _, err := remote.Read(b)
 			if err != nil {
 				return
@@ -111,8 +112,10 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
 
 			c.Recv += n
 
+			// Copy only the received packet bytes (e.g. ~90 B for Opus) out of
+			// the reused ReceiveMTU buffer instead of allocating 1472 B per packet.
 			packet := &rtp.Packet{}
-			if err := packet.Unmarshal(b[:n]); err != nil {
+			if err := packet.Unmarshal(bytes.Clone(b[:n])); err != nil {
 				return
 			}
 
