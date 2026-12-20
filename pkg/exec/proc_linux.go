@@ -10,6 +10,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// configurePipe enlarges a media pipe buffer on Linux so large keyframes
+// (e.g. 70-150 KiB H.264 IDRs) can be written atomically without blocking
+// mid-frame on the default 64 KiB pipe capacity. Uses SyscallConn to keep
+// the file descriptor registered with Go's non-blocking runtime poller.
+func configurePipe(f *os.File) {
+	const pipeBufferSize = 256 * 1024
+	if f == nil {
+		return
+	}
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = rc.Control(func(fd uintptr) {
+		_, _ = unix.FcntlInt(fd, unix.F_SETPIPE_SZ, pipeBufferSize)
+	})
+}
+
 // configureProcess creates a private process group so that signals can
 // reach both the child and descendants that have not left the group.
 // Pdeathsig requests termination when the creating OS thread dies.

@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Verify that supervised exits clean up descendants, including when the
@@ -148,5 +150,30 @@ func TestLinuxExitWithoutGroupCleanup(t *testing.T) {
 	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil || strings.Contains(string(stat), ") Z ") {
 		t.Fatalf("descendant %d was stopped: %s (%v)", pid, stat, err)
+	}
+}
+
+func TestLinuxConfigurePipe(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	configurePipe(w)
+
+	rc, err := w.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got int
+	if err := rc.Control(func(fd uintptr) {
+		got, _ = unix.FcntlInt(fd, unix.F_GETPIPE_SZ, 0)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got < 65536 {
+		t.Fatalf("pipe size = %d, want >= 65536", got)
 	}
 }
