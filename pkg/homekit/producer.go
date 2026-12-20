@@ -154,6 +154,14 @@ func (c *Client) Start() error {
 	var err error
 	c.stream, err = camera.NewStreamWithAccessory(c.hap, c.acc, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
 	if err != nil {
+		// Refresh /accessories once in case the cached slot became busy
+		// between GetMedias() and Start().
+		if freshAcc, accErr := c.hap.GetFirstAccessory(); accErr == nil {
+			c.acc = freshAcc
+			c.stream, err = camera.NewStreamWithAccessory(c.hap, c.acc, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
+		}
+	}
+	if err != nil {
 		return err
 	}
 
