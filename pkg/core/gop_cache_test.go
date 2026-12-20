@@ -94,3 +94,42 @@ func TestReceiverGOPCacheTruncatedSkipsReplayUntilNextKey(t *testing.T) {
 		t.Fatalf("expected replay [20] after new keyframe, got %v", got2)
 	}
 }
+
+func TestReceiverGOPCacheTimestampCompression(t *testing.T) {
+	codec := &Codec{Name: CodecH264}
+	media := &Media{Kind: KindVideo, Direction: DirectionRecvonly, Codecs: []*Codec{codec}}
+	recv := NewReceiver(media, codec)
+
+	isKey := func(p *Packet) bool {
+		return len(p.Payload) > 0 && p.Payload[0] == 1
+	}
+	recv.EnableGOPCache(16, 4096, isKey)
+
+	// 3 frames spaced 1 second apart (90000 ticks), middle frame split into 2 packets.
+	p1 := &rtp.Packet{Header: rtp.Header{SequenceNumber: 1, Timestamp: 100000}, Payload: []byte{1}}
+	p2a := &rtp.Packet{Header: rtp.Header{SequenceNumber: 2, Timestamp: 190000}, Payload: []byte{0}}
+	p2b := &rtp.Packet{Header: rtp.Header{SequenceNumber: 3, Timestamp: 190000}, Payload: []byte{0}}
+	p3 := &rtp.Packet{Header: rtp.Header{SequenceNumber: 4, Timestamp: 280000}, Payload: []byte{0}}
+	for _, p := range []*rtp.Packet{p1, p2a, p2b, p3} {
+		recv.WriteRTP(p)
+	}
+
+	var gotTS []uint32
+	child := &Node{Input: func(p *Packet) { gotTS = append(gotTS, p.Timestamp) }}
+	child.WithParent(&recv.Node)
+
+	wantTS := []uint32{280000 - 180, 280000 - 90, 280000 - 90, 280000}
+	if len(gotTS) != len(wantTS) {
+		t.Fatalf("got %v, want %v", gotTS, wantTS)
+	}
+	for i := range wantTS {
+		if gotTS[i] != wantTS[i] {
+			t.Fatalf("idx %d: got TS %d, want %d (all=%v)", i, gotTS[i], wantTS[i], gotTS)
+		}
+	}
+
+	// Original cached packet timestamps must not be mutated.
+	if p1.Timestamp != 100000 || p2a.Timestamp != 190000 || p3.Timestamp != 280000 {
+		t.Fatalf("original packets were mutated: %d, %d, %d", p1.Timestamp, p2a.Timestamp, p3.Timestamp)
+	}
+}
