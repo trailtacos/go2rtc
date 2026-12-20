@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -164,12 +165,38 @@ func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Rece
 	}
 
 	sender.HandleRTP(track)
+	c.mu.Lock()
 	c.Senders = append(c.Senders, sender)
+	c.mu.Unlock()
 	return nil
 }
 
+// StopUnusedTracks closes and forgets detached backchannel senders when a
+// talkback consumer disconnects while the HomeKit stream remains active.
+func (c *Client) StopUnusedTracks() {
+	var closed []*core.Sender
+
+	c.mu.Lock()
+	c.Senders = slices.DeleteFunc(c.Senders, func(sender *core.Sender) bool {
+		if sender.HasParent() {
+			return false
+		}
+		closed = append(closed, sender)
+		return true
+	})
+	c.mu.Unlock()
+
+	for _, sender := range closed {
+		sender.Close()
+	}
+}
+
 func (c *Client) Start() error {
-	if len(c.Receivers) == 0 && len(c.Senders) == 0 {
+	c.mu.Lock()
+	hasSenders := len(c.Senders) > 0
+	c.mu.Unlock()
+
+	if len(c.Receivers) == 0 && !hasSenders {
 		return errors.New("producer without tracks")
 	}
 
