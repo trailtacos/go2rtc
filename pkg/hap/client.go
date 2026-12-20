@@ -103,6 +103,10 @@ func (c *Client) Dial() (err error) {
 	if c.Conn, err = net.DialTimeout("tcp", c.DeviceAddress, ConnDialTimeout); err != nil {
 		return
 	}
+	if tc, ok := c.Conn.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
 
 	c.reader = bufio.NewReader(c.Conn)
 
