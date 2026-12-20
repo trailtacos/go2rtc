@@ -130,13 +130,16 @@ func (s *Stream) ExchangeEndpoints(videoSession, audioSession *srtp.Session) err
 	if err := char.Write(&req); err != nil {
 		return err
 	}
-	if err := s.client.PutCharacters(char); err != nil {
+	gotResp, err := s.client.PutCharacterWithResponse(char)
+	if err != nil {
 		return err
 	}
 
 	var res SetupEndpointsResponse
-	if err := s.client.GetCharacter(char); err != nil {
-		return err
+	if !gotResp {
+		if err := s.client.GetCharacter(char); err != nil {
+			return err
+		}
 	}
 	if err := char.ReadTLV8(&res); err != nil {
 		return err

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -348,6 +349,68 @@ func (c *Client) PutCharacters(characters ...*Character) error {
 	_, _ = io.ReadAll(res.Body) // important to "clear" body
 
 	return nil
+}
+
+// PutCharacterWithResponse writes char to /characteristics and, when the
+// characteristic advertises HAP write-response ("wr"), requests the updated
+// value inline ("r": true) to avoid a second GET round-trip.
+// It returns true if char.Value was populated from the write-response body.
+func (c *Client) PutCharacterWithResponse(char *Character) (bool, error) {
+	if !slices.Contains(char.Perms, "wr") {
+		return false, c.PutCharacters(char)
+	}
+
+	v := JSONCharacters{
+		Value: []JSONCharacter{
+			{
+				AID:      DeviceAID,
+				IID:      char.IID,
+				Value:    char.Value,
+				Response: true,
+			},
+		},
+	}
+	body, err := json.Marshal(v)
+	if err != nil {
+		return false, err
+	}
+
+	res, err := c.Put(PathCharacteristics, MimeJSON, bytes.NewReader(body))
+	if err != nil {
+		if res != nil && res.Body != nil {
+			_, _ = io.ReadAll(res.Body)
+		}
+		return false, err
+	}
+
+	data, err := io.ReadAll(res.Body) // important to "clear" body
+	if err != nil {
+		return false, err
+	}
+	if len(data) == 0 {
+		return false, nil
+	}
+
+	var resp JSONCharacters
+	if err = json.Unmarshal(data, &resp); err != nil {
+		return false, nil
+	}
+	for _, rc := range resp.Value {
+		if rc.IID != char.IID {
+			continue
+		}
+		if rc.Status != nil {
+			if status, ok := rc.Status.(float64); !ok || status != 0 {
+				return false, fmt.Errorf("hap: write-response status %v", rc.Status)
+			}
+		}
+		if rc.Value != nil {
+			char.Value = rc.Value
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 func (c *Client) GetImage(width, height int) ([]byte, error) {

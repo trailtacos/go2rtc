@@ -26,6 +26,9 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	if c.res != nil {
 		return <-c.res, c.err
 	}
+	if c.reader == nil {
+		c.reader = bufio.NewReader(c.Conn)
+	}
 	return http.ReadResponse(c.reader, req)
 }
 
