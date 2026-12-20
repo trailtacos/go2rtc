@@ -63,7 +63,7 @@ func (p *Proxy) handleCon(srv ServerProxy) error {
 			if res, err = handlePairings(req, srv); err != nil {
 				return err
 			}
-			if err = res.Write(p.con); err != nil {
+			if err = writeBufferedHTTP(p.con, res.Write); err != nil {
 				return err
 			}
 			continue
@@ -82,7 +82,7 @@ func (p *Proxy) handleCon(srv ServerProxy) error {
 			req.Body = io.NopCloser(bytes.NewReader(body))
 		}
 
-		if err = req.Write(p.acc); err != nil {
+		if err = writeBufferedHTTP(p.acc, req.Write); err != nil {
 			return err
 		}
 
@@ -133,10 +133,22 @@ func (p *Proxy) handleCon(srv ServerProxy) error {
 			res.Body = io.NopCloser(bytes.NewReader(body))
 		}
 
-		if err = res.Write(p.con); err != nil {
+		if err = writeBufferedHTTP(p.con, res.Write); err != nil {
 			return err
 		}
 	}
+}
+
+// writeBufferedHTTP serializes an HTTP request or response into a single
+// buffer so encrypted HAP connections emit one ChaCha20-Poly1305 frame and one
+// TCP flush instead of splitting headers and body across separate writes.
+func writeBufferedHTTP(w io.Writer, writeFn func(io.Writer) error) error {
+	var buf bytes.Buffer
+	if err := writeFn(&buf); err != nil {
+		return err
+	}
+	_, err := w.Write(buf.Bytes())
+	return err
 }
 
 func (p *Proxy) handleAcc() error {

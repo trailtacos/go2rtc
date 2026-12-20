@@ -28,6 +28,14 @@ type Conn struct {
 	//ClientID  string
 	SharedKey []byte
 
+	// Reusable scratch buffers to avoid per-frame heap allocations.
+	// Read fields are owned by the single reader; write fields are guarded by wmu.
+	readVerify [VerifySize]byte
+	readNonce  [NonceSize]byte
+	readCipher [packetSizeMax + Overhead]byte
+	writeFrame [VerifySize + packetSizeMax + Overhead]byte
+	writeNonce [NonceSize]byte
+
 	recv int
 	send int
 }
@@ -85,23 +93,26 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		return 0, errors.New("hap: read buffer is too small")
 	}
 
-	verify := make([]byte, VerifySize) // verify = plain message size
-	if _, err = io.ReadFull(c.rw, verify); err != nil {
+	if _, err = io.ReadFull(c.rw, c.readVerify[:]); err != nil {
 		return
 	}
 
-	n = int(binary.LittleEndian.Uint16(verify))
+	n = int(binary.LittleEndian.Uint16(c.readVerify[:]))
+	if n > packetSizeMax {
+		return 0, errors.New("hap: invalid packet size")
+	}
 
-	ciphertext := make([]byte, n+Overhead)
+	ciphertext := c.readCipher[:n+Overhead]
 	if _, err = io.ReadFull(c.rw, ciphertext); err != nil {
 		return
 	}
 
-	nonce := make([]byte, NonceSize)
-	binary.LittleEndian.PutUint64(nonce, c.decryptCnt)
+	setTCPQuickAck(c.conn)
+
+	binary.LittleEndian.PutUint64(c.readNonce[:], c.decryptCnt)
 	c.decryptCnt++
 
-	_, err = chacha20poly1305.DecryptAndVerify(c.decryptKey, b[:0], nonce, ciphertext, verify)
+	_, err = chacha20poly1305.DecryptAndVerify(c.decryptKey, b[:0], c.readNonce[:], ciphertext, c.readVerify[:])
 
 	c.recv += n
 	return
@@ -111,9 +122,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 
-	buf := make([]byte, 0, packetSizeMax+Overhead)
-	nonce := make([]byte, NonceSize)
-	verify := make([]byte, VerifySize)
+	verify := c.writeFrame[:VerifySize]
 
 	for len(b) > 0 {
 		size := len(b)
@@ -122,19 +131,16 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		}
 
 		binary.LittleEndian.PutUint16(verify, uint16(size))
-		if _, err = c.rw.Write(verify); err != nil {
-			return
-		}
 
-		binary.LittleEndian.PutUint64(nonce, c.encryptCnt)
+		binary.LittleEndian.PutUint64(c.writeNonce[:], c.encryptCnt)
 		c.encryptCnt++
 
-		_, err = chacha20poly1305.EncryptAndSeal(c.encryptKey, buf, nonce, b[:size], verify)
+		_, err = chacha20poly1305.EncryptAndSeal(c.encryptKey, c.writeFrame[VerifySize:VerifySize], c.writeNonce[:], b[:size], verify)
 		if err != nil {
 			return
 		}
 
-		if _, err = c.rw.Write(buf[:size+Overhead]); err != nil {
+		if _, err = c.rw.Write(c.writeFrame[:VerifySize+size+Overhead]); err != nil {
 			return
 		}
 
@@ -150,6 +156,11 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 
 func (c *Conn) Close() error {
 	return c.conn.Close()
+}
+
+// NetConn returns the underlying network connection wrapped by this encrypted HAP Conn.
+func (c *Conn) NetConn() net.Conn {
+	return c.conn
 }
 
 func (c *Conn) LocalAddr() net.Addr {

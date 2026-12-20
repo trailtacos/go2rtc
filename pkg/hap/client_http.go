@@ -39,6 +39,7 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	if c.reader == nil {
 		c.reader = bufio.NewReader(c.Conn)
 	}
+	setTCPQuickAck(c.Conn)
 	res, err := http.ReadResponse(c.reader, req)
 	if err != nil {
 		return nil, err
@@ -110,18 +111,17 @@ func ReadResponse(r *bufio.Reader, req *http.Request) (*http.Response, error) {
 }
 
 func WriteEvent(w io.Writer, res *http.Response) error {
-	return res.Write(&eventWriter{w: w})
-}
-
-type eventWriter struct {
-	w    io.Writer
-	done bool
-}
-
-func (e *eventWriter) Write(p []byte) (n int, err error) {
-	if !e.done {
-		p = append([]byte("EVENT/1.0"), p[8:]...)
-		e.done = true
+	// Buffer the full EVENT/1.0 message so encrypted HAP connections emit a
+	// single ChaCha20-Poly1305 frame and single TCP flush instead of splitting
+	// headers and body across multiple writes.
+	buf := bytes.NewBuffer([]byte{0})
+	if err := res.Write(buf); err != nil {
+		return err
 	}
-	return e.w.Write(p)
+	b := buf.Bytes()
+	if len(b) >= len(ProtoEvent) {
+		copy(b[:len(ProtoEvent)], ProtoEvent)
+	}
+	_, err := w.Write(b)
+	return err
 }
