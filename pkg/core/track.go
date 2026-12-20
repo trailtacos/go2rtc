@@ -91,8 +91,32 @@ func (r *Receiver) replayGOP(child *Node) {
 	if r.gopTruncated || len(r.gop) == 0 || child == nil || child.Input == nil {
 		return
 	}
-	for _, pkt := range r.gop {
-		child.Input(pkt)
+	n := len(r.gop)
+	frames := 0
+	for i := 1; i < n; i++ {
+		if r.gop[i].Timestamp != r.gop[i-1].Timestamp {
+			frames++
+		}
+	}
+	if frames == 0 {
+		for _, pkt := range r.gop {
+			child.Input(pkt)
+		}
+		return
+	}
+	// Pack cached GOP frame timestamps tightly (1 ms / 90 ticks apart at 90 kHz)
+	// ending at the newest live frame's timestamp so WebRTC players decode
+	// straight to live without inflating their jitter buffer with a 1-2s burst.
+	const step uint32 = 90
+	lastTS := r.gop[n-1].Timestamp
+	frameIdx := 0
+	for i, pkt := range r.gop {
+		if i > 0 && pkt.Timestamp != r.gop[i-1].Timestamp {
+			frameIdx++
+		}
+		clone := *pkt
+		clone.Timestamp = lastTS - uint32(frames-frameIdx)*step
+		child.Input(&clone)
 	}
 }
 
