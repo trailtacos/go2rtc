@@ -209,3 +209,48 @@ func TestStopProducersRechecksPending(t *testing.T) {
 		t.Fatal("unused producer was not stopped after negotiation")
 	}
 }
+
+func TestNewLoopbackFFmpegAlias(t *testing.T) {
+	resetTestStreams(t)
+	HandleFunc("rtsp", func(string) (core.Producer, error) { return &testProducer{}, nil })
+	HandleFunc("ffmpeg", func(string) (core.Producer, error) { return &testProducer{}, nil })
+	RedirectFunc("rtsp", func(source string) (string, error) {
+		return "rtsp://127.0.0.1:8554/" + source[5:], nil
+	})
+
+	target, err := New("porch_doorbell", "rtsp://10.0.0.10/cam")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// HA Generic Camera registers ffmpeg:rtsp://127.0.0.1:8554/<stream> + self-transcode fallback.
+	alias, err := New(
+		"generic_doorbell",
+		"ffmpeg:rtsp://127.0.0.1:8554/porch_doorbell",
+		"ffmpeg:generic_doorbell#audio=opus#query=log_level=debug",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alias != target {
+		t.Fatalf("expected loopback ffmpeg wrapper to alias target stream (%p != %p)", alias, target)
+	}
+
+	// Transcoding options on the loopback URL must NOT alias.
+	transcoded, err := New("transcoded_doorbell", "ffmpeg:rtsp://127.0.0.1:8554/porch_doorbell#video=h264")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transcoded == target {
+		t.Fatal("expected loopback ffmpeg with transcode options to create its own stream")
+	}
+
+	// A different port on localhost (e.g. another RTSP server) must NOT alias.
+	otherPort, err := New("other_port", "ffmpeg:rtsp://127.0.0.1:554/porch_doorbell")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherPort == target {
+		t.Fatal("expected loopback RTSP on non-go2rtc port not to alias")
+	}
+}
