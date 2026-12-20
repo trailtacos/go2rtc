@@ -327,5 +327,12 @@ func RegisterDefaultCodecs(m *webrtc.MediaEngine) error {
 		}
 	}
 
+	// Advertise Chromium's playout-delay RTP header extension so browsers
+	// and Android WebView minimize video jitter-buffer playout lag.
+	_ = m.RegisterHeaderExtension(
+		webrtc.RTPHeaderExtensionCapability{URI: PlayoutDelayURI},
+		webrtc.RTPCodecTypeVideo,
+	)
+
 	return nil
 }

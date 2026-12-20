@@ -8,15 +8,22 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
+const PlayoutDelayURI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
+
+// playoutDelayPayload encodes MIN=0 ms, MAX=50 ms (5 * 10 ms units) in the
+// 24-bit Chromium playout-delay header extension format.
+var playoutDelayPayload = []byte{0x00, 0x00, 0x05}
+
 type Track struct {
-	kind     string
-	id       string
-	streamID string
-	sequence uint16
-	ssrc     uint32
-	writer   webrtc.TrackLocalWriter
-	sender   *core.Sender // asked for a keyframe on PLI/FIR
-	mu       sync.Mutex
+	kind           string
+	id             string
+	streamID       string
+	sequence       uint16
+	ssrc           uint32
+	playoutDelayID uint8
+	writer         webrtc.TrackLocalWriter
+	sender         *core.Sender // asked for a keyframe on PLI/FIR
+	mu             sync.Mutex
 	// G.711 timestamps survive replacing a sender with a new input format.
 	audioTimestamp uint32
 }
@@ -33,6 +40,15 @@ func (t *Track) Bind(context webrtc.TrackLocalContext) (webrtc.RTPCodecParameter
 	t.mu.Lock()
 	t.ssrc = uint32(context.SSRC())
 	t.writer = context.WriteStream()
+	t.playoutDelayID = 0
+	if t.kind == core.KindVideo {
+		for _, ext := range context.HeaderExtensions() {
+			if ext.URI == PlayoutDelayURI && ext.ID > 0 && ext.ID <= 14 {
+				t.playoutDelayID = uint8(ext.ID)
+				break
+			}
+		}
+	}
 	t.mu.Unlock()
 
 	for _, parameters := range context.CodecParameters() {
@@ -46,6 +62,7 @@ func (t *Track) Bind(context webrtc.TrackLocalContext) (webrtc.RTPCodecParameter
 func (t *Track) Unbind(context webrtc.TrackLocalContext) error {
 	t.mu.Lock()
 	t.writer = nil
+	t.playoutDelayID = 0
 	t.mu.Unlock()
 	return nil
 }
@@ -88,6 +105,12 @@ func (t *Track) writeRTP(payloadType uint8, packet *rtp.Packet, frameSize int) (
 		if frameSize != 0 {
 			header.Timestamp = t.audioTimestamp
 			t.audioTimestamp += uint32(len(packet.Payload) / frameSize)
+		}
+		if t.playoutDelayID != 0 {
+			header.Extensions = nil
+			header.Extension = false
+			header.ExtensionProfile = 0
+			_ = header.SetExtension(t.playoutDelayID, playoutDelayPayload)
 		}
 		_, err = t.writer.WriteRTP(&header, packet.Payload)
 	}
