@@ -32,6 +32,7 @@ type Muxer struct {
 	frameHeader [64]byte
 	startHeader [24]byte
 	syncBody    [24]byte
+	frameBuf    []byte
 
 	err error
 }
@@ -185,15 +186,22 @@ func (m *Muxer) WriteFrame(f Frame) error {
 
 	// FFmpeg checks the distance from the most recent syncpoint at every
 	// frame boundary. Large frames need a fresh syncpoint before the next.
+	// Coalesce optional syncpoint, frame header, and payload into a single
+	// Write so pipes do not wake FFmpeg mid-frame or reset deadlines per chunk.
+	out := m.frameBuf[:0]
 	if m.distance < 0 || m.distance+len(b)+len(f.Data) > muxDistance {
 		// global_key_pts packs a PTS and its time base ID into one integer.
 		pts := uint64(f.PTS)*m.baseCount + uint64(m.baseIDs[f.StreamID])
 		s := appendFields(m.syncBody[:0], pts, 0) // zero back_ptr: no seek on a pipe
-		m.distance = m.writeHeader(syncCode, s)
+		start := len(out)
+		out = m.appendHeader(out, syncCode, s)
+		m.distance = len(out) - start
 	}
 
-	m.write(b)
-	m.write(f.Data)
+	out = append(out, b...)
+	out = append(out, f.Data...)
+	m.frameBuf = out
+	m.write(out)
 	m.distance += len(b) + len(f.Data)
 
 	return m.err
@@ -202,6 +210,13 @@ func (m *Muxer) WriteFrame(f Frame) error {
 // writeHeader writes a start-code packet, including the optional CRC for
 // large forward pointers and the mandatory CRC for the body.
 func (m *Muxer) writeHeader(code uint64, body []byte) int {
+	out := m.appendHeader(m.frameBuf[:0], code, body)
+	m.frameBuf = out
+	m.write(out)
+	return len(out)
+}
+
+func (m *Muxer) appendHeader(dst []byte, code uint64, body []byte) []byte {
 	b := binary.BigEndian.AppendUint64(m.startHeader[:0], code)
 	n := len(body) + 4
 	b = appendFields(b, uint64(n))
@@ -210,15 +225,9 @@ func (m *Muxer) writeHeader(code uint64, body []byte) int {
 		b = binary.BigEndian.AppendUint32(b, crc(0, b))
 	}
 
-	m.write(b)
-	m.write(body)
-
-	// The start-code header has already been written, so its scratch
-	// space can now hold the body checksum.
-	binary.BigEndian.PutUint32(m.startHeader[:4], crc(0, body))
-	m.write(m.startHeader[:4])
-
-	return len(b) + n
+	dst = append(dst, b...)
+	dst = append(dst, body...)
+	return binary.BigEndian.AppendUint32(dst, crc(0, body))
 }
 
 // Keep the first transport error. Subsequent writes must not append data to

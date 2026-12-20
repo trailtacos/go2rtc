@@ -198,6 +198,48 @@ func TestMuxerLargeHeader(t *testing.T) {
 	}
 }
 
+type writeCountWriter struct {
+	bytes.Buffer
+	writes int
+}
+
+func (w *writeCountWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return w.Buffer.Write(p)
+}
+
+func TestMuxerWriteFrameSingleWrite(t *testing.T) {
+	w := &writeCountWriter{}
+	m, err := NewMuxer(w, []Stream{{
+		Class:    classVideo,
+		Tag:      "H264",
+		TimeBase: TimeBase{1, 90000},
+		Width:    768,
+		Height:   1024,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Frame 0 triggers a syncpoint + frame header + payload -> still 1 Write.
+	w.writes = 0
+	if err := m.WriteFrame(Frame{StreamID: 0, PTS: 0, Key: true, Data: []byte{0, 0, 0, 1, 0x65, 1, 2}}); err != nil {
+		t.Fatal(err)
+	}
+	if w.writes != 1 {
+		t.Fatalf("WriteFrame with syncpoint made %d Write calls, want 1", w.writes)
+	}
+
+	// Frame 1 (no syncpoint) -> 1 Write.
+	w.writes = 0
+	if err := m.WriteFrame(Frame{StreamID: 0, PTS: 3000, Key: false, Data: []byte{0, 0, 0, 1, 0x41, 3, 4}}); err != nil {
+		t.Fatal(err)
+	}
+	if w.writes != 1 {
+		t.Fatalf("WriteFrame without syncpoint made %d Write calls, want 1", w.writes)
+	}
+}
+
 func BenchmarkMuxerWriteFrame(b *testing.B) {
 	for _, tt := range []struct {
 		name string
