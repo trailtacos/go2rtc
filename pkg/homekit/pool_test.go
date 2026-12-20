@@ -23,13 +23,14 @@ func TestHAPPoolReuseAndExpiry(t *testing.T) {
 	defer s1.Close()
 
 	h1 := &hap.Client{DeviceAddress: "10.0.100.112:38677", Conn: c1}
-	putPooledHAP("homekit://test-1", h1)
+	acc1 := &hap.Accessory{AID: 1}
+	putPooledHAP("homekit://test-1", h1, acc1)
 
-	got := takePooledHAP("homekit://test-1")
-	if got != h1 {
-		t.Fatalf("takePooledHAP = %v, want %v", got, h1)
+	got, gotAcc := takePooledHAP("homekit://test-1")
+	if got != h1 || gotAcc != acc1 {
+		t.Fatalf("takePooledHAP = (%v, %v), want (%v, %v)", got, gotAcc, h1, acc1)
 	}
-	if takePooledHAP("homekit://test-1") != nil {
+	if got2, _ := takePooledHAP("homekit://test-1"); got2 != nil {
 		t.Fatal("expected pool entry to be popped after take")
 	}
 
@@ -37,8 +38,8 @@ func TestHAPPoolReuseAndExpiry(t *testing.T) {
 	c2, s2 := net.Pipe()
 	defer s2.Close()
 	h2 := &hap.Client{DeviceAddress: "10.0.100.112:38677", Conn: c2}
-	putPooledHAP("homekit://test-1", h1)
-	putPooledHAP("homekit://test-1", h2)
+	putPooledHAP("homekit://test-1", h1, acc1)
+	putPooledHAP("homekit://test-1", h2, acc1)
 
 	buf := make([]byte, 1)
 	if _, err := s1.Read(buf); err == nil {
@@ -52,7 +53,7 @@ func TestHAPPoolReuseAndExpiry(t *testing.T) {
 	hapPool["homekit://test-1"] = entry
 	hapPoolMu.Unlock()
 
-	if takePooledHAP("homekit://test-1") != nil {
+	if got3, _ := takePooledHAP("homekit://test-1"); got3 != nil {
 		t.Fatal("expected expired pooled client to be discarded")
 	}
 	if _, err := s2.Read(buf); err == nil {
@@ -69,15 +70,16 @@ func TestDialUsesPooledHAPWithoutNetwork(t *testing.T) {
 	defer s1.Close()
 
 	pooled := &hap.Client{DeviceAddress: "10.0.100.112:38677", Conn: c1}
+	acc := &hap.Accessory{AID: 1}
 	key := "homekit://10.0.100.112:38677?device_id=AA:BB:CC:DD:EE:FF"
-	putPooledHAP(key, pooled)
+	putPooledHAP(key, pooled, acc)
 
 	client, err := Dial(key, nil)
 	if err != nil {
 		t.Fatalf("Dial with pooled conn: %v", err)
 	}
-	if !client.reused || client.hap != pooled {
-		t.Fatalf("expected reused pooled client, got reused=%v hap=%v", client.reused, client.hap)
+	if !client.reused || client.hap != pooled || client.acc != acc {
+		t.Fatalf("expected reused pooled client+acc, got reused=%v hap=%v acc=%v", client.reused, client.hap, client.acc)
 	}
 }
 

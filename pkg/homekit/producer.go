@@ -55,9 +55,10 @@ type Client struct {
 
 func Dial(rawURL string, server *srtp.Server) (*Client, error) {
 	var conn *hap.Client
+	var cachedAcc *hap.Accessory
 	var err error
 	reused := false
-	if conn = takePooledHAP(rawURL); conn != nil {
+	if conn, cachedAcc = takePooledHAP(rawURL); conn != nil {
 		reused = true
 	} else {
 		conn, err = hap.Dial(rawURL)
@@ -81,6 +82,7 @@ func Dial(rawURL string, server *srtp.Server) (*Client, error) {
 			Transport:  conn,
 		},
 		hap:    conn,
+		acc:    cachedAcc,
 		srtp:   server,
 		stopCh: make(chan struct{}),
 		reused: reused,
@@ -91,6 +93,32 @@ func Dial(rawURL string, server *srtp.Server) (*Client, error) {
 
 func (c *Client) Conn() net.Conn {
 	return c.hap.Conn
+}
+
+func (c *Client) redialFreshHAP() error {
+	c.mu.Lock()
+	old := c.hap
+	c.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	c.reused = false
+	dialFn := c.dialHAP
+	if dialFn == nil {
+		dialFn = hap.Dial
+	}
+	fresh, err := dialFn(c.Source)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.hap = fresh
+	c.Transport = fresh
+	if fresh.Conn != nil && fresh.Conn.RemoteAddr() != nil {
+		c.RemoteAddr = fresh.Conn.RemoteAddr().String()
+	}
+	c.mu.Unlock()
+	return nil
 }
 
 func (c *Client) GetMedias() []*core.Media {
@@ -104,21 +132,8 @@ func (c *Client) GetMedias() []*core.Media {
 		acc, err = c.hap.GetFirstAccessory()
 		if err != nil && c.reused {
 			// Pooled idle HAP socket went stale; transparently re-dial once.
-			_ = c.hap.Close()
-			c.reused = false
-			dialFn := c.dialHAP
-			if dialFn == nil {
-				dialFn = hap.Dial
-			}
-			var fresh *hap.Client
-			fresh, err = dialFn(c.Source)
-			if err != nil {
+			if c.redialFreshHAP() != nil {
 				return nil
-			}
-			c.hap = fresh
-			c.Transport = fresh
-			if fresh.Conn != nil && fresh.Conn.RemoteAddr() != nil {
-				c.RemoteAddr = fresh.Conn.RemoteAddr().String()
 			}
 			acc, err = c.hap.GetFirstAccessory()
 		}
@@ -290,6 +305,16 @@ func (c *Client) Start() error {
 	c.mu.Unlock()
 
 	stream, err := camera.PrepareStreamWithAccessory(c.hap, c.acc, c.videoSession, c.audioSession)
+	if err != nil && c.reused {
+		// Pooled HAP socket went stale or cached accessory slot changed;
+		// transparently re-dial and refresh /accessories once.
+		if redialErr := c.redialFreshHAP(); redialErr == nil {
+			if freshAcc, accErr := c.hap.GetFirstAccessory(); accErr == nil {
+				c.acc = freshAcc
+				stream, err = camera.PrepareStreamWithAccessory(c.hap, c.acc, c.videoSession, c.audioSession)
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -407,10 +432,11 @@ func (c *Client) Stop() error {
 
 	if poolConn {
 		c.mu.Lock()
+		acc := c.acc
 		c.hap = nil
 		c.Transport = nil
 		c.mu.Unlock()
-		putPooledHAP(c.Source, hapClient)
+		putPooledHAP(c.Source, hapClient, acc)
 	}
 
 	return c.Connection.Stop()
@@ -430,9 +456,15 @@ func (c *Client) startMJPEG() error {
 
 	for {
 		b, err := c.hap.GetImage(1920, 1080)
+		if err != nil && c.reused {
+			if c.redialFreshHAP() == nil {
+				b, err = c.hap.GetImage(1920, 1080)
+			}
+		}
 		if err != nil {
 			return err
 		}
+		c.reused = false
 
 		c.Recv += len(b)
 

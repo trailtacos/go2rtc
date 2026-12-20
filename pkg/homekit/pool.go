@@ -11,6 +11,7 @@ const hapPoolMaxIdle = 2 * time.Minute
 
 type pooledHAP struct {
 	client   *hap.Client
+	acc      *hap.Accessory
 	lastUsed time.Time
 }
 
@@ -19,11 +20,12 @@ var (
 	hapPool   = map[string]pooledHAP{}
 )
 
-// takePooledHAP pops an idle, verified HAP client for key if one is available
-// and within hapPoolMaxIdle. Expired clients are closed and discarded.
-func takePooledHAP(key string) *hap.Client {
+// takePooledHAP pops an idle, verified HAP client (and its cached accessory
+// tree, if available) for key when within hapPoolMaxIdle. Expired clients are
+// closed and discarded.
+func takePooledHAP(key string) (*hap.Client, *hap.Accessory) {
 	if key == "" {
-		return nil
+		return nil, nil
 	}
 	hapPoolMu.Lock()
 	entry, ok := hapPool[key]
@@ -33,19 +35,19 @@ func takePooledHAP(key string) *hap.Client {
 	hapPoolMu.Unlock()
 
 	if !ok || entry.client == nil {
-		return nil
+		return nil, nil
 	}
 	if time.Since(entry.lastUsed) > hapPoolMaxIdle {
 		_ = entry.client.Close()
-		return nil
+		return nil, nil
 	}
-	return entry.client
+	return entry.client, entry.acc
 }
 
-// putPooledHAP returns a healthy, cleanly-framed HAP client to the idle pool
-// for reuse by the next session. Any previously pooled client for the same key
-// is closed.
-func putPooledHAP(key string, client *hap.Client) {
+// putPooledHAP returns a healthy, cleanly-framed HAP client and its accessory
+// tree to the idle pool for reuse by the next session. Any previously pooled
+// client for the same key is closed.
+func putPooledHAP(key string, client *hap.Client, acc *hap.Accessory) {
 	if key == "" || client == nil || client.Conn == nil {
 		if client != nil {
 			_ = client.Close()
@@ -56,7 +58,7 @@ func putPooledHAP(key string, client *hap.Client) {
 
 	hapPoolMu.Lock()
 	prev, ok := hapPool[key]
-	hapPool[key] = pooledHAP{client: client, lastUsed: time.Now()}
+	hapPool[key] = pooledHAP{client: client, acc: acc, lastUsed: time.Now()}
 	hapPoolMu.Unlock()
 
 	if ok && prev.client != nil && prev.client != client {
