@@ -282,4 +282,20 @@ func TestNewLoopbackFFmpegAlias(t *testing.T) {
 	if otherPort == target {
 		t.Fatal("expected loopback RTSP on non-go2rtc port not to alias")
 	}
+
+	// Streams loaded directly from YAML before rtsp.Init() must also alias once
+	// the RTSP redirect is registered.
+	resetTestStreams(t)
+	yamlTarget := NewStream("rtsp://10.0.0.10/cam")
+	streams["porch_doorbell"] = yamlTarget
+	streams["generic_from_yaml"] = NewStream([]string{
+		"ffmpeg:rtsp://127.0.0.1:8554/porch_doorbell",
+		"ffmpeg:generic_from_yaml#audio=opus#query=log_level=debug",
+	})
+	RedirectFunc("rtsp", func(source string) (string, error) {
+		return "rtsp://127.0.0.1:8554/" + source[5:], nil
+	})
+	if got := Get("generic_from_yaml"); got != yamlTarget {
+		t.Fatalf("expected YAML loopback stream to alias target (%p != %p)", got, yamlTarget)
+	}
 }
