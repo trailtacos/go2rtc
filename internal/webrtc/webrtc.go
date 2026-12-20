@@ -59,6 +59,13 @@ func Init() {
 		}
 	}
 
+	if len(stuns) > 0 {
+		// Pre-warm the cached STUN public IP in the background so the first
+		// WebRTC viewer never blocks on a STUN lookup.
+		servers := append([]string(nil), stuns...)
+		go func() { _, _ = webrtc.GetCachedPublicIP(servers...) }()
+	}
+
 	webrtc.OnNewListener = func(ln any) {
 		switch ln := ln.(type) {
 		case *net.TCPListener:
