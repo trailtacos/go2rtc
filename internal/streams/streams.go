@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +64,13 @@ func New(name string, sources ...string) (*Stream, error) {
 		}
 	}
 
+	if target := localLoopbackAlias(name, sources); target != nil {
+		streamsMu.Lock()
+		streams[name] = target
+		streamsMu.Unlock()
+		return target, nil
+	}
+
 	// Preserve an existing stream when re-registered with the exact same
 	// sources (e.g. Home Assistant calling PUT /api/streams before each
 	// WebRTC offer) so active consumers stay visible and share producers.
@@ -77,6 +85,56 @@ func New(name string, sources ...string) (*Stream, error) {
 	streamsMu.Unlock()
 
 	return stream, nil
+}
+
+// localLoopbackAlias checks whether a New() registration is a pass-through
+// loopback wrapper around an existing local stream (e.g. Home Assistant's
+// Generic Camera registering ffmpeg:rtsp://127.0.0.1:8554/<stream> plus an
+// optional self-transcode fallback ffmpeg:<name>#audio=opus).
+func localLoopbackAlias(name string, sources []string) *Stream {
+	if len(sources) == 0 {
+		return nil
+	}
+
+	raw := sources[0]
+	// Only match plain pass-through rtsp:// or ffmpeg:rtsp:// with no # options.
+	if strings.ContainsRune(raw, '#') {
+		return nil
+	}
+	raw = strings.TrimPrefix(raw, "ffmpeg:")
+
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "rtsp" || u.RawQuery != "" || len(u.Path) <= 1 {
+		return nil
+	}
+
+	host := u.Hostname()
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return nil
+	}
+
+	targetName := u.Path[1:]
+	if targetName == name {
+		return nil
+	}
+
+	// Verify the RTSP port matches this go2rtc instance's RTSP server when known.
+	if loc, err := Location("rtsp:" + targetName); err == nil && loc != "" {
+		if lu, err := url.Parse(loc); err == nil && lu.Port() != "" && u.Port() != lu.Port() {
+			return nil
+		}
+	}
+
+	// Any additional sources must only be self-transcode fallbacks for `name`;
+	// if other distinct sources exist, keep a separate stream so they are not dropped.
+	prefix := "ffmpeg:" + name + "#"
+	for _, s := range sources[1:] {
+		if !strings.HasPrefix(s, prefix) {
+			return nil
+		}
+	}
+
+	return Get(targetName)
 }
 
 func Patch(name string, source string) (*Stream, error) {

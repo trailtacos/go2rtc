@@ -3,11 +3,30 @@ package ffmpeg
 import (
 	"errors"
 	"io"
+	"net/url"
 
 	"github.com/AlexxIT/go2rtc/internal/exec"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/nut"
 )
+
+// pipeExecQuery forwards exec I/O timeout options from an ffmpeg source query
+// without leaking ffmpeg-specific params (such as #audio=opus) into exec.Open.
+func pipeExecQuery(query url.Values) url.Values {
+	if query == nil {
+		return nil
+	}
+	var out url.Values
+	for _, key := range []string{"timeout", "starttimeout"} {
+		if v := query.Get(key); v != "" {
+			if out == nil {
+				out = url.Values{}
+			}
+			out.Set(key, v)
+		}
+	}
+	return out
+}
 
 // openPipeInput attaches a local stream to stdin; exec selects the output transport.
 func openPipeInput(source string, args *sourceArgs) (core.Producer, error) {
@@ -15,7 +34,7 @@ func openPipeInput(source string, args *sourceArgs) (core.Producer, error) {
 		return nil, errors.New("ffmpeg: input=nut does not support RTSP query parameters")
 	}
 
-	return exec.Open(source, args.String(), nil, func(w io.WriteCloser) (func(), error) {
+	return exec.Open(source, args.String(), pipeExecQuery(args.query), func(w io.WriteCloser) (func(), error) {
 		cons := &pipeConsumer{Consumer: nut.NewConsumer(w, nil)}
 		cons.Source = source
 
