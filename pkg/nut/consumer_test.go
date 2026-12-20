@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/h264"
 	"github.com/pion/rtp"
 )
 
@@ -352,4 +353,75 @@ func TestConsumerWaitStop(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Wait blocked after Stop")
 	}
+}
+
+func TestConsumerPrewritesHeadersWhenVideoConfigKnown(t *testing.T) {
+	// Valid 640x480 Constrained Baseline SPS + PPS in base64 sprop-parameter-sets.
+	const sprop = "Z0IAKeKQFge2BqwYBBuHiRFQ,aM48gA=="
+	videoCodec := &core.Codec{
+		Name:        core.CodecH264,
+		ClockRate:   90000,
+		PayloadType: core.PayloadTypeRAW,
+		FmtpLine:    "packetization-mode=1;profile-level-id=420029;sprop-parameter-sets=" + sprop,
+	}
+	audioCodec := &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
+
+	r, w := io.Pipe()
+	c := NewConsumer(w, nil)
+
+	videoRecv := core.NewReceiver(c.Medias[0], videoCodec)
+	audioRecv := core.NewReceiver(c.Medias[1], audioCodec)
+	if err := c.AddTrack(c.Medias[0], videoCodec, videoRecv); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.AddTrack(c.Medias[1], audioCodec, audioRecv); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start() must flush the NUT main + stream headers BEFORE any media frame arrives.
+	c.Start()
+	defer c.Stop()
+
+	demuxCh := make(chan *Demuxer, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		d, err := NewDemuxer(r)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		demuxCh <- d
+	}()
+
+	var d *Demuxer
+	select {
+	case d = <-demuxCh:
+	case err := <-errCh:
+		t.Fatalf("NewDemuxer failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("NUT headers were not pre-written on Start()")
+	}
+	if len(d.Streams) != 2 || d.Streams[0].Tag != "H264" || d.Streams[1].Tag != "Opus" {
+		t.Fatalf("unexpected pre-written streams: %+v", d.Streams)
+	}
+
+	// Audio sent before the first video keyframe must still be dropped.
+	// Call the handler synchronously so this check runs strictly before the keyframe.
+	c.Senders[1].Handler(&rtp.Packet{Header: rtp.Header{Timestamp: 100}, Payload: []byte{0xF8, 0x01}})
+
+	// Now send a video IDR keyframe and wait until it is written before sending audio.
+	idr := h264.JoinNALU([]byte{0x65, 0x88, 0x84, 0x01})
+	videoRecv.WriteRTP(&rtp.Packet{Header: rtp.Header{Timestamp: 9000}, Payload: idr})
+
+	f0, err := d.ReadFrame()
+	if err != nil || f0.StreamID != 0 || !f0.Key || f0.PTS != 0 {
+		t.Fatalf("first frame = %+v, err = %v; want keyframe on stream 0 at PTS 0", f0, err)
+	}
+
+	audioRecv.WriteRTP(&rtp.Packet{Header: rtp.Header{Timestamp: 1060}, Payload: []byte{0xF8, 0x02}})
+	f1, err := d.ReadFrame()
+	if err != nil || f1.StreamID != 1 || !bytes.Equal(f1.Data, []byte{0xF8, 0x02}) {
+		t.Fatalf("second frame = %+v, err = %v; want audio payload {0xF8, 0x02}", f1, err)
+	}
+	_ = r.Close()
 }
