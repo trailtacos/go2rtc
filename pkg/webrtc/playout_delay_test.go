@@ -172,3 +172,36 @@ func TestTrackWriteRTPAttachesPlayoutDelayWithoutMutatingCaller(t *testing.T) {
 		t.Fatalf("audio track unexpectedly attached header extension: %+v", awriter.headers)
 	}
 }
+
+type discardTrackWriter struct{}
+
+func (discardTrackWriter) WriteRTP(*rtp.Header, []byte) (int, error) { return 0, nil }
+func (discardTrackWriter) Write(b []byte) (int, error)               { return len(b), nil }
+
+func TestTrackWriteRTPPlayoutDelayZeroAllocs(t *testing.T) {
+	pkt := &rtp.Packet{Header: rtp.Header{Timestamp: 90000}, Payload: []byte{0x65, 0x01}}
+
+	baseTrack := NewTrack(core.KindVideo)
+	if _, err := baseTrack.Bind(&stubTrackContext{ssrc: 1, writer: discardTrackWriter{}}); err != nil {
+		t.Fatal(err)
+	}
+	baseAllocs := testing.AllocsPerRun(100, func() {
+		_ = baseTrack.WriteRTP(96, pkt)
+	})
+
+	pdTrack := NewTrack(core.KindVideo)
+	if _, err := pdTrack.Bind(&stubTrackContext{
+		ssrc:   1,
+		writer: discardTrackWriter{},
+		exts:   []webrtc.RTPHeaderExtensionParameter{{URI: PlayoutDelayURI, ID: 5}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pdAllocs := testing.AllocsPerRun(100, func() {
+		_ = pdTrack.WriteRTP(96, pkt)
+	})
+
+	if pdAllocs > baseAllocs {
+		t.Fatalf("WriteRTP with playout-delay allocated %.1f times/op vs %.1f baseline", pdAllocs, baseAllocs)
+	}
+}

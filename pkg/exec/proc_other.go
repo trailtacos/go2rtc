@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+func configurePipe(_ *os.File) {}
+
 // Non-Linux platforms use the standard process attributes. No process
 // group or Windows job object is created, so descendants are not managed.
 func configureProcess(_ *exec.Cmd) {}

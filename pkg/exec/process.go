@@ -81,6 +81,7 @@ func Start(args []string, opt Options) (*Process, error) {
 			return nil, err
 		}
 		defer r.Close()
+		configurePipe(w)
 		p.stdin, cmd.Stdin = w, r
 		p.writeTimer = p.newPipeTimer(w)
 	}
@@ -92,6 +93,7 @@ func Start(args []string, opt Options) (*Process, error) {
 			return nil, err
 		}
 		defer w.Close()
+		configurePipe(r)
 		p.stdout, cmd.Stdout = r, w
 		p.readTimer = p.newPipeTimer(r)
 	}

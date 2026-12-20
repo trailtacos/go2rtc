@@ -11,11 +11,12 @@ import (
 )
 
 type Stream struct {
-	producers []*Producer
-	consumers []core.Consumer
-	mu        sync.Mutex
-	pending   atomic.Int32
-	stopTimer *time.Timer
+	producers    []*Producer
+	consumers    []core.Consumer
+	cachedMedias []*core.Media
+	mu           sync.Mutex
+	pending      atomic.Int32
+	stopTimer    *time.Timer
 }
 
 func NewStream(source any) *Stream {
@@ -77,8 +78,88 @@ func (s *Stream) Sources() []string {
 func (s *Stream) SetSource(source string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.cachedMedias = nil
 	for _, prod := range s.producers {
 		prod.SetSource(source)
+	}
+}
+
+// CachedMedias returns a snapshot of media descriptors observed from previous
+// runs of this stream, or nil if no cache exists or any producer is already
+// active (in which case synchronous AddConsumer is already instantaneous).
+func (s *Stream) CachedMedias() []*core.Media {
+	for _, prod := range s.getProducers() {
+		if prod.started() {
+			return nil
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.cachedMedias) == 0 {
+		return nil
+	}
+	out := make([]*core.Media, len(s.cachedMedias))
+	for i, m := range s.cachedMedias {
+		out[i] = m.Clone()
+	}
+	return out
+}
+
+// InvalidateCachedMedias clears cached producer media descriptors so the next
+// consumer negotiates synchronously against live producers.
+func (s *Stream) InvalidateCachedMedias() {
+	s.mu.Lock()
+	s.cachedMedias = nil
+	s.mu.Unlock()
+}
+
+func (s *Stream) cacheMedias(medias []*core.Media) {
+	if len(medias) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range medias {
+		if m == nil || len(m.Codecs) == 0 {
+			continue
+		}
+		var filtered []*core.Codec
+		for _, c := range m.Codecs {
+			if c == nil || c.Name == core.CodecJPEG || c.Name == core.CodecRAW {
+				continue
+			}
+			filtered = append(filtered, c.Clone())
+		}
+		if len(filtered) == 0 {
+			continue
+		}
+		var existing *core.Media
+		for _, cm := range s.cachedMedias {
+			if cm.Kind == m.Kind && cm.Direction == m.Direction {
+				existing = cm
+				break
+			}
+		}
+		if existing == nil {
+			s.cachedMedias = append(s.cachedMedias, &core.Media{
+				Kind:      m.Kind,
+				Direction: m.Direction,
+				Codecs:    filtered,
+			})
+			continue
+		}
+		for _, fc := range filtered {
+			dup := false
+			for _, ec := range existing.Codecs {
+				if ec.Name == fc.Name && ec.ClockRate == fc.ClockRate && ec.Channels == fc.Channels {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				existing.Codecs = append(existing.Codecs, fc)
+			}
+		}
 	}
 }
 

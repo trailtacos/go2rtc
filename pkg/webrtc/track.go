@@ -20,8 +20,9 @@ type Track struct {
 	streamID       string
 	sequence       uint16
 	ssrc           uint32
-	playoutDelayID uint8
-	writer         webrtc.TrackLocalWriter
+	playoutDelayID   uint8
+	playoutDelayExts []rtp.Extension
+	writer           webrtc.TrackLocalWriter
 	sender         *core.Sender // asked for a keyframe on PLI/FIR
 	mu             sync.Mutex
 	// G.711 timestamps survive replacing a sender with a new input format.
@@ -41,10 +42,15 @@ func (t *Track) Bind(context webrtc.TrackLocalContext) (webrtc.RTPCodecParameter
 	t.ssrc = uint32(context.SSRC())
 	t.writer = context.WriteStream()
 	t.playoutDelayID = 0
+	t.playoutDelayExts = nil
 	if t.kind == core.KindVideo {
 		for _, ext := range context.HeaderExtensions() {
 			if ext.URI == PlayoutDelayURI && ext.ID > 0 && ext.ID <= 14 {
-				t.playoutDelayID = uint8(ext.ID)
+				var hdr rtp.Header
+				if hdr.SetExtension(uint8(ext.ID), playoutDelayPayload) == nil {
+					t.playoutDelayID = uint8(ext.ID)
+					t.playoutDelayExts = hdr.Extensions
+				}
 				break
 			}
 		}
@@ -63,6 +69,7 @@ func (t *Track) Unbind(context webrtc.TrackLocalContext) error {
 	t.mu.Lock()
 	t.writer = nil
 	t.playoutDelayID = 0
+	t.playoutDelayExts = nil
 	t.mu.Unlock()
 	return nil
 }
@@ -106,11 +113,10 @@ func (t *Track) writeRTP(payloadType uint8, packet *rtp.Packet, frameSize int) (
 			header.Timestamp = t.audioTimestamp
 			t.audioTimestamp += uint32(len(packet.Payload) / frameSize)
 		}
-		if t.playoutDelayID != 0 {
-			header.Extensions = nil
-			header.Extension = false
-			header.ExtensionProfile = 0
-			_ = header.SetExtension(t.playoutDelayID, playoutDelayPayload)
+		if len(t.playoutDelayExts) != 0 {
+			header.Extension = true
+			header.ExtensionProfile = 0xBEDE
+			header.Extensions = t.playoutDelayExts
 		}
 		_, err = t.writer.WriteRTP(&header, packet.Payload)
 	}

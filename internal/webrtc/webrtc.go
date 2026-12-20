@@ -15,6 +15,8 @@ import (
 	"github.com/AlexxIT/go2rtc/internal/app"
 	"github.com/AlexxIT/go2rtc/internal/streams"
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/creds"
+	"github.com/AlexxIT/go2rtc/pkg/transcode"
 	"github.com/AlexxIT/go2rtc/pkg/webrtc"
 	pion "github.com/pion/webrtc/v4"
 	"github.com/rs/zerolog"
@@ -260,6 +262,50 @@ func asyncHandler(tr *ws.Transport, msg *ws.Message) (err error) {
 
 	switch mode {
 	case core.ModePassiveConsumer:
+		// If the stream is idle and we already know its producer codecs from a
+		// previous run, answer the SDP offer immediately so ICE + DTLS run in
+		// parallel with camera/FFmpeg startup instead of sequentially after it.
+		if hints := matchEarlyMedias(conn.GetMedias(), stream.CachedMedias()); hints != nil {
+			answer, err := conn.GetAnswerWithHints(hints)
+			log.Trace().Msgf("[webrtc] early answer\n%s", answer)
+			if err != nil {
+				log.Error().Err(err).Caller().Send()
+				_ = conn.Close()
+				return err
+			}
+
+			addDone := make(chan struct{})
+			tr.WithContext(func(ctx map[any]any) {
+				ctx["webrtc_ready"] = addDone
+			})
+
+			go func() {
+				defer close(addDone)
+				if err := stream.AddConsumer(conn); err != nil {
+					log.Debug().Err(err).Msg("[webrtc] early add consumer")
+					stream.InvalidateCachedMedias()
+					_ = conn.Close()
+					errMsg := creds.SecretString(err.Error())
+					tr.Write(&ws.Message{Type: "error", Value: msg.Type + ": " + errMsg})
+					return
+				}
+				if conn.IsClosed() {
+					stream.RemoveConsumer(conn)
+				}
+			}()
+
+			if apiV2 {
+				desc := pion.SessionDescription{Type: pion.SDPTypeAnswer, SDP: answer}
+				tr.Write(&ws.Message{Type: "webrtc", Value: desc})
+			} else {
+				tr.Write(&ws.Message{Type: "webrtc/answer", Value: answer})
+			}
+
+			sendAnswer.Done(nil)
+			asyncCandidates(tr, conn)
+			return nil
+		}
+
 		// 2. AddConsumer, so we get new tracks
 		if err = stream.AddConsumer(conn); err != nil {
 			log.Debug().Err(err).Msg("[webrtc] add consumer")
@@ -293,6 +339,42 @@ func asyncHandler(tr *ws.Transport, msg *ws.Message) (err error) {
 	return nil
 }
 
+// matchEarlyMedias matches an incoming WebRTC consumer's offered medias against
+// cached producer medias from a prior run of an idle stream. It returns nil if
+// any requested backchannel (recvonly) media has no cached match or if no
+// outgoing (sendonly) tracks match, causing the caller to fall back to the
+// standard synchronous AddConsumer negotiation path.
+func matchEarlyMedias(consMedias, cachedMedias []*core.Media) map[string]*core.Codec {
+	if len(cachedMedias) == 0 {
+		return nil
+	}
+	hints := make(map[string]*core.Codec)
+	for _, consMedia := range consMedias {
+		var matchedCodec *core.Codec
+		for _, prodMedia := range cachedMedias {
+			if prodCodec, consCodec := transcode.MatchMedia(prodMedia, consMedia); prodCodec != nil {
+				matchedCodec = consCodec
+				break
+			}
+		}
+		switch consMedia.Direction {
+		case core.DirectionSendonly:
+			if matchedCodec != nil {
+				hints[consMedia.ID] = matchedCodec
+			}
+		case core.DirectionRecvonly:
+			if matchedCodec == nil {
+				// Backchannel not yet cached; negotiate synchronously to discover it.
+				return nil
+			}
+		}
+	}
+	if len(hints) == 0 {
+		return nil
+	}
+	return hints
+}
+
 // getConn - get existing PeerConnection for this WebSocket transport
 func getConn(tr *ws.Transport) (conn *webrtc.Conn) {
 	tr.WithContext(func(ctx map[any]any) {
@@ -304,6 +386,14 @@ func getConn(tr *ws.Transport) (conn *webrtc.Conn) {
 // renegotiate - process new offer for existing PeerConnection.
 // For example, browser changes audio direction from recvonly to sendrecv for two-way audio.
 func renegotiate(tr *ws.Transport, stream *streams.Stream, conn *webrtc.Conn, offer string, apiV2 bool) error {
+	var ready chan struct{}
+	tr.WithContext(func(ctx map[any]any) {
+		ready, _ = ctx["webrtc_ready"].(chan struct{})
+	})
+	if ready != nil {
+		<-ready
+	}
+
 	log.Trace().Msgf("[webrtc] renegotiation offer:\n%s", offer)
 
 	medias, err := conn.SetReOffer(offer)

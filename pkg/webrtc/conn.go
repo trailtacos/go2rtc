@@ -1,10 +1,13 @@
 package webrtc
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -23,7 +26,12 @@ type Conn struct {
 
 	offer    string
 	closed   core.Waiter
+	isClosed atomic.Bool
 	rtcpOnce sync.Once
+
+	sendersMu  sync.Mutex
+	connected  bool
+	earlyHints map[string]*core.Codec
 
 	receiverMu sync.Mutex
 }
@@ -102,8 +110,8 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
 			}()
 		}
 
+		b := make([]byte, ReceiveMTU)
 		for {
-			b := make([]byte, ReceiveMTU)
 			n, _, err := remote.Read(b)
 			if err != nil {
 				return
@@ -111,8 +119,10 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
 
 			c.Recv += n
 
+			// Copy only the received packet bytes (e.g. ~90 B for Opus) out of
+			// the reused ReceiveMTU buffer instead of allocating 1472 B per packet.
 			packet := &rtp.Packet{}
-			if err := packet.Unmarshal(b[:n]); err != nil {
+			if err := packet.Unmarshal(bytes.Clone(b[:n])); err != nil {
 				return
 			}
 
@@ -147,7 +157,11 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
 					go readRTCP(sender)
 				}
 			})
-			for _, sender := range c.Senders {
+			c.sendersMu.Lock()
+			c.connected = true
+			senders := slices.Clone(c.Senders)
+			c.sendersMu.Unlock()
+			for _, sender := range senders {
 				sender.FlushAndStart()
 			}
 		case webrtc.PeerConnectionStateDisconnected, webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
@@ -161,10 +175,17 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
 }
 
 func (c *Conn) MarshalJSON() ([]byte, error) {
+	c.sendersMu.Lock()
+	defer c.sendersMu.Unlock()
 	return json.Marshal(c.Connection)
 }
 
+func (c *Conn) IsClosed() bool {
+	return c.isClosed.Load()
+}
+
 func (c *Conn) Close() error {
+	c.isClosed.Store(true)
 	c.closed.Done(nil)
 	return c.pc.Close()
 }
