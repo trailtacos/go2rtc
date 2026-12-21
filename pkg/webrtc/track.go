@@ -10,10 +10,13 @@ import (
 
 const PlayoutDelayURI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
 
-// playoutDelayPayload encodes MIN=0 ms, MAX=0 ms in the 24-bit Chromium
-// playout-delay header extension format, instructing WebRTC players to render
-// decoded video frames immediately instead of holding a jitter/A-V sync buffer.
-var playoutDelayPayload = []byte{0x00, 0x00, 0x00}
+// playoutDelayPayload encodes MIN=0 ms, MAX=100 ms (10 x 10 ms units) in the
+// 24-bit Chromium playout-delay header extension format:
+//   - MIN=0 ms keeps latency minimal when jitter is low.
+//   - MAX=100 ms caps adaptive jitter-buffer growth while still giving WebRTC
+//     players ~3 frames of breathing room to absorb Wi-Fi jitter bursts without
+//     hard-freezing playback.
+var playoutDelayPayload = []byte{0x00, 0x00, 0x0A}
 
 type Track struct {
 	kind           string

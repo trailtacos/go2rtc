@@ -144,6 +144,12 @@ func TestTrackWriteRTPAttachesPlayoutDelayWithoutMutatingCaller(t *testing.T) {
 	if !bytes.Equal(got, playoutDelayPayload) {
 		t.Fatalf("playout-delay payload = %x, want %x", got, playoutDelayPayload)
 	}
+	// Verify 12-bit MIN=0ms, 12-bit MAX=100ms (10 * 10ms units).
+	minMs := (int(got[0])<<4 | int(got[1])>>4) * 10
+	maxMs := ((int(got[1])&0x0F)<<8 | int(got[2])) * 10
+	if minMs != 0 || maxMs != 100 {
+		t.Fatalf("decoded playout-delay = min %dms, max %dms; want min 0ms, max 100ms", minMs, maxMs)
+	}
 	if writer.headers[0].ExtensionProfile != 0xBEDE {
 		t.Fatalf("ExtensionProfile = 0x%x, want 0xBEDE", writer.headers[0].ExtensionProfile)
 	}

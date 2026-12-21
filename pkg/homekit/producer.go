@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -459,10 +460,10 @@ func (c *Client) Start() error {
 
 	select {
 	case <-deadline.C:
+		return fmt.Errorf("homekit: media timeout: %w", os.ErrDeadlineExceeded)
 	case <-c.stopCh:
+		return nil
 	}
-
-	return nil
 }
 
 func (c *Client) Stop() error {
