@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -192,10 +193,10 @@ func (c *Client) Start() error {
 
 	select {
 	case <-deadline.C:
+		return fmt.Errorf("homekit: media timeout: %w", os.ErrDeadlineExceeded)
 	case <-c.stopCh:
+		return nil
 	}
-
-	return nil
 }
 
 func (c *Client) Stop() error {
